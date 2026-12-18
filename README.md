@@ -65,6 +65,28 @@ results = enumerator.enumerate_pair("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1", clean_smi
 results = enumerator.enumerate_pair("c1ccc(B(O)O)cc1", "c1ccc(Br)cc1", sort_reactants=False)
 ```
 
+#### Custom Reaction SMARTS
+
+When no bundled template covers a reaction you need, provide your own SMARTS
+via `custom_reactions`.  Custom reactions bypass the Key-based template index
+and are tried against every reactant pair in both orientations:
+
+```python
+from smartreact import ReactionEnumerator
+
+custom = {
+    "n_alkylation": "[NX3;H1,H2:1].[C:2][Br,Cl,I]>>[N:1][C:2]",
+}
+
+with ReactionEnumerator(custom_reactions=custom) as enumerator:
+    # Custom reactions supplement bundled templates — they don't replace them.
+    results = enumerator.enumerate_pair("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")
+    for r in results:
+        print(r.reaction_name, r.products)
+```
+
+Invalid SMARTS raise `ValueError` at construction time.
+
 #### Available Reactions
 
 `reaction_list` accepts any subset of the 37 bundled reaction names:
@@ -76,6 +98,48 @@ names = available_reactions()  # ['amide_coupling', 'amine_acetylation', ..., 'w
 print_reactions()  # name, template count and reactant families (e.g. suzuki: X + Boronate, Boronic)
 print_reactions(detailed=True)  # also lists the exact SMARTS-RX categories of each reactant
 ```
+
+The 37 reactions with their SMARTS-RX reactant families:
+
+| Reaction | Templates | Reactant 1 | Reactant 2 |
+| --- | ---: | --- | --- |
+| amide_coupling | 288 | Acid, Thioacid | Amine |
+| amine_acetylation | 720 | AcidX | Amine |
+| amine_sulfonation | 432 | Sulfonyl | Amine |
+| ART | 12 | X | Boronate |
+| B-H | 1584 | X | Amine |
+| C_C_decarboxylation | 220 | Acid, Ester | X |
+| chan_lam | 333 | Amine, NitrogenHeterocycle | Boronate, Boronic |
+| cross_electrophile_coupling | 196 | X | X |
+| deoxygenative_coupling | 120 | X | Alcohol |
+| ester_schotten_baumann | 260 | AcidX | Alcohol, Phenol |
+| ester_sulfonic_schotten_baumann | 130 | Sulfonyl | Alcohol, Phenol |
+| esterification | 104 | Acid, Thioacid | Alcohol, Phenol |
+| heck | 44 | X | Alkene/MichaelAcceptor |
+| horner_wadsworth_emmons | 8 | Phosphate | Aldehyde |
+| imidazole_condensation_acid | 60 | Acid | Amine |
+| imidazole_condensation_amine | 60 | Aldehyde | Amine |
+| imidazole_Xketone_synthesis | 10 | XKetone | Amidine |
+| mitsunobu | 60 | Phenol, Thiophenol | Alcohol |
+| negishi_batch | 44 | X | Metals |
+| negishi_insitu | 176 | X | X |
+| oxadiazole_condensation | 8 | Acid | Hydrazine, HydroxyAmidine |
+| pinacolatoborylation | 1 | Boronate | Alkene/MichaelAcceptor |
+| reductive_amination_aldehyde | 144 | Aldehyde | Amine |
+| reductive_amination_ketone | 252 | Ketone | Amine |
+| sn2_nheterocycle | 16 | X | NitrogenHeterocycle |
+| snar_alcohol | 468 | X | Alcohol, Phenol |
+| snar_amine | 864 | X, XF | Amine |
+| snar_thiol | 468 | X | Thiol, Thiophenol |
+| sonogashira | 90 | Mesylate, X | Alkyne |
+| suzuki | 264 | X | Boronate, Boronic |
+| tetrazole_synthesis | 4 | Azide | Nitrile |
+| triazole_synthesis_1 | 2 | Azide | Alkyne |
+| triazole_synthesis_2 | 12 | Hydrazine | IsoCyanate, Nitrile, ThioisoCyanate |
+| ullmann_phenol | 132 | X | Phenol |
+| ullmann_X | 1936 | X | X |
+| urea_formation | 144 | IsoCyanate | Amine |
+| williamson | 104 | Alcohol, Phenol | X |
 
 #### Batch Processing
 
@@ -143,6 +207,53 @@ result = keygen.classify("c1ccc(Br)cc1")
 cats, subs, subsubs = result.categories()
 print(cats, subs, subsubs)
 ```
+
+#### Post-Enumeration Deprotection
+
+Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
+that survive reaction conditions. The recommended workflow is:
+
+1. **Enumerate** reactions with the protected building blocks
+2. **Deprotect** the products afterwards to unmask the final functional groups
+
+`deprotect_smiles` lives in its own `smartreact.deprotection` module (also
+available from the package root) and uses the 25 built-in RDKit `rdDeprotect`
+rules plus 13 custom rules for thiol, carboxylic-acid ester, and additional
+amine/alcohol groups.
+
+```python
+from smartreact import ReactionEnumerator, deprotect_smiles, get_deprotections
+
+# Enumerate with protected building blocks
+with ReactionEnumerator(n_cores=4) as enumerator:
+    results = enumerator.enumerate_pair(
+        "O=C(OC(C)(C)C)Nc1ccc(Br)nc1",  # Boc-protected amine + aryl bromide
+        "c1ccc(B(O)O)cc1",               # phenylboronic acid
+    )
+
+# Post-enumeration: deprotect the products
+for r in results:
+    deprotected = [deprotect_smiles(p) for p in r.products]
+    print(r.reaction_name, deprotected)
+
+# Standalone deprotection
+deprotect_smiles("O=C(OC(C)(C)C)Nc1ccc(-c2ccccc2)nc1")  # Boc → free amine
+
+# Inspect the full rule set
+for d in get_deprotections():
+    print(d.deprotection_class, d.abbreviation, d.full_name)
+```
+
+The custom rules cover protecting groups absent from RDKit's defaults:
+
+| Class | Groups |
+| --- | --- |
+| Thiol | Trt (trityl), Acm (acetamidomethyl), StBu (tert-butylthio), PMB |
+| Acid (ester) | tBu, Me, Et, Bn (skips carbamates like Boc/Cbz) |
+| Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
+| Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
+
+See the [examples/preprocessing_pipeline](examples/preprocessing_pipeline.ipynb) notebook for a full walkthrough.
 
 #### Preprocessing Molecule Libraries
 

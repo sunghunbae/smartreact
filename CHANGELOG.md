@@ -9,6 +9,10 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 - `sort_reactants` argument (default `True`) on `ReactionEnumerator.enumerate_pair`, `products_for_pair`, `enumerate_pairs` and `enumerate_pairs_lazy`. With `sort_reactants=False`, `reactant_a` and `reactant_b` of each result keep the order of the input pair, so a caller can supply reactants in a deterministic order. The default behaviour is unchanged.
 - CI test matrix running the test suite with pip on Python 3.10, 3.11, 3.12, 3.13 and 3.14. Python 3.14 is the first release whose Linux default start method is `forkserver`
 - `available_reactions()` returns the sorted names of the 37 bundled reactions, ready to use as `reaction_list`. `print_reactions()` prints each name with its number of templates and the SMARTS-RX families accepted for each reactant. `print_reactions(detailed=True)` also lists the exact Level 3 categories
+- `smartreact.deprotection` module: `deprotect_smiles()` removes common protecting groups from SMILES using the 25 built-in RDKit `rdDeprotect` rules plus 13 custom rules for thiol (Trt, Acm, StBu, PMB), carboxylic-acid ester (tBu, Me, Et, Bn — skip carbamates), amine (Alloc, Ns, Troc) and alcohol (TBDPS, Allyl) groups. Importable as `from smartreact import deprotect_smiles` or `from smartreact.deprotection import deprotect_smiles`. Designed as a **post-enumeration** step: enumerate reactions with the protected building blocks, then deprotect the products. `get_deprotections()` returns the full rule set
+- `custom_reactions` parameter on `ReactionEnumerator`: a `{name: smarts}` dict of user-defined reaction SMARTS. Custom reactions bypass the Key-based template index and are tried against every pair in both orientations, supplementing (not replacing) bundled templates. Invalid SMARTS raise `ValueError` at construction
+- Full reaction table with reactant categories added to the README
+- `examples/preprocessing_pipeline.ipynb` notebook: full pipeline walkthrough (clean → classify → enumerate → deprotect products → custom SMARTS)
 
 ### Fixed
 

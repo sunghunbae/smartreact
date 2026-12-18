@@ -2,6 +2,7 @@
 
 from .cleaning import clean_smiles
 from .conversion import detect_format, read_sdf_block, read_sdf_file, to_smiles
+from .deprotection import deprotect_smiles, get_deprotections
 from .enumerator import ReactionEnumerator
 from .keygen import KeyGenerator, KeysLibrary, load_rules
 from .keys import (
@@ -37,6 +38,8 @@ __all__ = [
     "build_template_index",
     "candidate_templates",
     "clean_smiles",
+    "deprotect_smiles",
+    "get_deprotections",
     "to_smiles",
     "detect_format",
     "read_sdf_file",
