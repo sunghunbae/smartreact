@@ -11,7 +11,7 @@ from .keys import (
     orders_for_template,
 )
 from .preprocessing import load_preprocessed, preprocess_smiles, save_preprocessed
-from .templates import load_templates
+from .templates import available_reactions, load_templates, print_reactions
 from .types import KeyMatch, KeysResult, ReactionResult, ReactionTemplate, Rule
 
 try:
@@ -24,6 +24,8 @@ __all__ = [
     "KeyGenerator",
     "KeysLibrary",
     "load_templates",
+    "available_reactions",
+    "print_reactions",
     "load_rules",
     "ReactionTemplate",
     "ReactionResult",

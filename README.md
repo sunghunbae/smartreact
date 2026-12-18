@@ -65,6 +65,18 @@ results = enumerator.enumerate_pair("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1", clean_smi
 results = enumerator.enumerate_pair("c1ccc(B(O)O)cc1", "c1ccc(Br)cc1", sort_reactants=False)
 ```
 
+#### Available Reactions
+
+`reaction_list` accepts any subset of the 37 bundled reaction names:
+
+```python
+from smartreact import available_reactions, print_reactions
+
+names = available_reactions()  # ['amide_coupling', 'amine_acetylation', ..., 'williamson']
+print_reactions()  # name, template count and reactant families (e.g. suzuki: X + Boronate, Boronic)
+print_reactions(detailed=True)  # also lists the exact SMARTS-RX categories of each reactant
+```
+
 #### Batch Processing
 
 ```python

@@ -8,6 +8,7 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 
 - `sort_reactants` argument (default `True`) on `ReactionEnumerator.enumerate_pair`, `products_for_pair`, `enumerate_pairs` and `enumerate_pairs_lazy`. With `sort_reactants=False`, `reactant_a` and `reactant_b` of each result keep the order of the input pair, so a caller can supply reactants in a deterministic order. The default behaviour is unchanged.
 - CI test matrix running the test suite with pip on Python 3.10, 3.11, 3.12, 3.13 and 3.14. Python 3.14 is the first release whose Linux default start method is `forkserver`
+- `available_reactions()` returns the sorted names of the 37 bundled reactions, ready to use as `reaction_list`. `print_reactions()` prints each name with its number of templates and the SMARTS-RX families accepted for each reactant. `print_reactions(detailed=True)` also lists the exact Level 3 categories
 
 ### Fixed
 
