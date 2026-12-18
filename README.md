@@ -95,10 +95,20 @@ Here are starter recipes for common reactions not in the bundled set:
 | s_alkylation | `[SX2;H1:1].[C:2][Br,Cl,I]>>[S:1][C:2]` | Thiol + alkyl halide → thioether |
 | epoxide_aminolysis | `[NX3;H1,H2:1].[C:2]1[O:3][C:4]1>>[N:1][C:2][C:4][O;H1:3]` | Amine + epoxide → amino alcohol |
 | carbamate_formation | `[O;H1:1].[N:2]=[C:3]=[O:4]>>[O:1][C:3](=[O:4])[N:2]` | Alcohol + isocyanate → carbamate |
+| thiourea_formation | `[NX3;H1,H2:1].[N:2]=[C:3]=[S:4]>>[N:1][C:3](=[S:4])[N:2]` | Amine + isothiocyanate → thiourea |
+| grignard_aldehyde | `[C;H1:1]=O.[Mg][C:2]>>[C:1]([OH])[C:2]` | Aldehyde + RMgX → secondary alcohol |
 | thiol_michael | `[SX2;H1:1].[C:2]=[C:3][C:4]=[O:5]>>[S:1][C:2][C:3][C:4]=[O:5]` | Thiol + enone → 1,4-addition |
 | wittig | `[C;H1:1]=[O:2].[C:3]=[P]>>[C:1]=[C:3]` | Aldehyde + ylide → alkene |
 | knoevenagel | `[C;H1:1]=O.[C;H2:2]([C:3]=[O:4])[C:5]=[O:6]>>[C:1]=[C:2]([C:3]=[O:4])[C:5]=[O:6]` | Aldehyde + active methylene |
+| schiff_base | `[NX3;H2:1].[C;H1:2]=O>>[N:1]=[C:2]` | Primary amine + aldehyde → imine |
+| hydrazone | `[NH2:1][N:2].[CH1:3]=O>>[N:1](/[N:2])=[C:3]` | Hydrazine/hydrazide + aldehyde |
+| oxime | `[NH2:1][OH:2].[C:3]=O>>[N:1]([OH:2])=[C:3]` | Hydroxylamine + carbonyl → oxime |
+| paal_knorr_pyrrole | `[C:1](=O)[C:2][C:3][C:4](=O).[NH2:5]>>[C:1]1=[C:2][C:3]=[C:4][N:5]1` | 1,4-Diketone + amine → pyrrole |
+| benzimidazole | `[NH2:1]c1ccccc1[NH2:2].[C;H1:3]=O>>[N:1]1c2ccccc2[N:2]=[C:3]1` | *o*-Phenylenediamine + aldehyde |
+| pyrazole | `[C:1](=O)[CH2:2][C:3](=O).[NH2:4][NH2:5]>>[C:1]1=[C:2][C:3]=[N:4][N:5]1` | 1,3-Diketone + hydrazine → pyrazole |
 | acyl_chloride_ester | `[O;H1:1].[C:2](=[O:3])Cl>>[O:1][C:2]=[O:3]` | Alcohol + acyl chloride → ester |
+| sulfonate_ester | `[O;H1:1].[S:2](=[O:3])(=[O:4])Cl>>[O:1][S:2](=[O:3])=[O:4]` | Alcohol + sulfonyl chloride → sulfonate |
+| sufex_sulfonamide | `[NX3;H1,H2:1].[S:2](=[O:3])(=[O:4])F>>[N:1][S:2](=[O:3])=[O:4]` | Amine + sulfonyl fluoride (SuFEx) |
 
 See the [examples/preprocessing_pipeline](examples/preprocessing_pipeline.ipynb) notebook for validated demonstrations of each.
 
