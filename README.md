@@ -1,6 +1,6 @@
 ## smartreact
 
-[![CI](https://github.com/MolecularAI/smartreact/actions/workflows/test.yml/badge.svg)](https://github.com/MolecularAI/smartreact/actions/workflows/test.yml)
+[![CI](https://github.com/sunghunbae/smartreact/actions/workflows/test.yml/badge.svg)](https://github.com/sunghunbae/smartreact/actions/workflows/test.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
@@ -10,18 +10,10 @@ Enumerate forward synthesis products at scale. Every prediction is tied to a nam
 
 Only RDKit is pulled in as a runtime dependency.
 
-**With pip** (from PyPI):
-
 ```bash
-pip install smartreact
-```
-
-**With pixi** (handles the rdkit dependency via conda-forge). [Install pixi](https://pixi.sh/latest/#installation) first, then:
-
-```bash
-git clone https://github.com/MolecularAI/smartreact.git
+git clone https://github.com/sunghunbae/smartreact.git
 cd smartreact
-pixi install
+pip install .
 ```
 
 ### Quick Start
