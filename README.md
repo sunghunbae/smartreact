@@ -87,6 +87,21 @@ with ReactionEnumerator(custom_reactions=custom) as enumerator:
 
 Invalid SMARTS raise `ValueError` at construction time.
 
+Here are starter recipes for common reactions not in the bundled set:
+
+| Name | SMARTS | Description |
+| --- | --- | --- |
+| n_alkylation | `[NX3;H1,H2:1].[C:2][Br,Cl,I]>>[N:1][C:2]` | Amine + alkyl halide → N-alkylated |
+| s_alkylation | `[SX2;H1:1].[C:2][Br,Cl,I]>>[S:1][C:2]` | Thiol + alkyl halide → thioether |
+| epoxide_aminolysis | `[NX3;H1,H2:1].[C:2]1[O:3][C:4]1>>[N:1][C:2][C:4][O;H1:3]` | Amine + epoxide → amino alcohol |
+| carbamate_formation | `[O;H1:1].[N:2]=[C:3]=[O:4]>>[O:1][C:3](=[O:4])[N:2]` | Alcohol + isocyanate → carbamate |
+| thiol_michael | `[SX2;H1:1].[C:2]=[C:3][C:4]=[O:5]>>[S:1][C:2][C:3][C:4]=[O:5]` | Thiol + enone → 1,4-addition |
+| wittig | `[C;H1:1]=[O:2].[C:3]=[P]>>[C:1]=[C:3]` | Aldehyde + ylide → alkene |
+| knoevenagel | `[C;H1:1]=O.[C;H2:2]([C:3]=[O:4])[C:5]=[O:6]>>[C:1]=[C:2]([C:3]=[O:4])[C:5]=[O:6]` | Aldehyde + active methylene |
+| acyl_chloride_ester | `[O;H1:1].[C:2](=[O:3])Cl>>[O:1][C:2]=[O:3]` | Alcohol + acyl chloride → ester |
+
+See the [examples/preprocessing_pipeline](examples/preprocessing_pipeline.ipynb) notebook for validated demonstrations of each.
+
 #### Available Reactions
 
 `reaction_list` accepts any subset of the 37 bundled reaction names:
