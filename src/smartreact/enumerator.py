@@ -245,7 +245,8 @@ class ReactionEnumerator:
         Optional mapping of ``{name: smarts}`` for user-defined reaction
         SMARTS.  Custom reactions bypass the Key-based template index and
         are tried against every reactant pair in both orientations.  They
-        supplement (do not replace) the bundled templates.
+        supplement the bundled templates.  Pass ``reaction_list=[]`` with
+        ``custom_reactions`` to use only custom reactions (no bundled templates).
     """
 
     def __init__(
@@ -269,7 +270,11 @@ class ReactionEnumerator:
         else:
             # Materialise once: it is consumed here and replayed in each worker.
             self._reaction_list = tuple(reaction_list)
-            self.templates = load_templates(reaction_list=self._reaction_list)
+            if self._reaction_list:
+                self.templates = load_templates(reaction_list=self._reaction_list)
+            else:
+                # Empty list: no bundled templates (custom-only mode).
+                self.templates = []
         self._bundled_templates = self.templates
         self.template_index = build_template_index(self.templates)
         self.log_file = log_file
@@ -293,6 +298,11 @@ class ReactionEnumerator:
                         name=name,
                     )
                 )
+        if not self.templates and not self._custom_templates:
+            raise ValueError(
+                "No reaction templates: reaction_list is empty and no "
+                "custom_reactions were provided."
+            )
         self._pool: ProcessPoolExecutor | None = None
 
     def _get_pool(self) -> ProcessPoolExecutor:

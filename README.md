@@ -70,11 +70,21 @@ custom = {
     "n_alkylation": "[NX3;H1,H2:1].[C:2][Br,Cl,I]>>[N:1][C:2]",
 }
 
+# Custom + bundled (default): custom reactions supplement bundled templates.
 with ReactionEnumerator(custom_reactions=custom) as enumerator:
-    # Custom reactions supplement bundled templates — they don't replace them.
     results = enumerator.enumerate_pair("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")
     for r in results:
         print(r.reaction_name, r.products)
+
+# Custom-only: pass reaction_list=[] to skip all bundled templates.
+with ReactionEnumerator(custom_reactions=custom, reaction_list=[]) as enumerator:
+    results = enumerator.enumerate_pair("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")
+    # → only n_alkylation fires
+
+# Custom + specific bundled: combine with a subset of the 37 bundled reactions.
+with ReactionEnumerator(custom_reactions=custom, reaction_list=["suzuki"]) as enumerator:
+    results = enumerator.enumerate_pair("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1")
+    # → suzuki (bundled) + n_alkylation (custom, if it matches)
 ```
 
 Invalid SMARTS raise `ValueError` at construction time.

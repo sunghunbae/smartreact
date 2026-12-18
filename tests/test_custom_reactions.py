@@ -59,6 +59,26 @@ def test_invalid_custom_smarts_raises():
         ReactionEnumerator(custom_reactions={"bad": ">>>"})
 
 
+def test_custom_only_with_empty_reaction_list():
+    """reaction_list=[] with custom_reactions uses only custom templates."""
+    custom = {"n_alkylation": N_ALKYLATION_SMARTS}
+    with ReactionEnumerator(
+        n_cores=1,
+        custom_reactions=custom,
+        reaction_list=[],
+    ) as enumerator:
+        assert len(enumerator.templates) == 0, "No bundled templates expected"
+        results = enumerator.enumerate_pair("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")
+    names = {r.reaction_name for r in results}
+    assert names == {"n_alkylation"}
+
+
+def test_empty_reaction_list_without_custom_raises():
+    """Empty reaction_list with no custom_reactions should raise ValueError."""
+    with pytest.raises(ValueError, match="No reaction templates"):
+        ReactionEnumerator(reaction_list=[])
+
+
 def test_custom_reaction_enumerate_pairs():
     """Custom reactions work through enumerate_pairs (batch API)."""
     custom = {"n_alkylation": N_ALKYLATION_SMARTS}
