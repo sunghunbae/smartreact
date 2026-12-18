@@ -32,7 +32,7 @@ for result in results:
     print(f"Products: {result.products}")
 ```
 
-See [`notebooks/examples.ipynb`](notebooks/examples.ipynb) for more detailed examples.
+See [`examples/preprocessing_pipeline.ipynb`](examples/preprocessing_pipeline.ipynb) for more detailed examples.
 
 ### Usage
 
@@ -309,7 +309,7 @@ Any SMILES not present in `keys_map` are classified on-the-fly as a fallback.
 - **Memory-efficient streaming**: `enumerate_pairs_lazy()` processes pairs in fixed-size chunks and yields results incrementally, keeping peak memory proportional to `chunk_size` rather than the total input size.
 - **Preprocessing**: `preprocess_smiles()` classifies each molecule once and returns a `dict[str, set[str]]` that can be passed to `enumerate_pairs(precomputed_keys=...)`. This is most useful when the same molecules appear in many pairs, e.g. when enumerating all pairwise combinations of a library.
 - **SMILES standardization**: All enumeration methods and `preprocess_smiles` accept `clean_smiles=True` to normalize SMILES before processing (removes isotopes, strips salts/solvents, neutralizes charges, keeps the largest fragment).
-- **Reaction Selection**: All 36 available reaction types are used by default. Pass a custom list to restrict enumeration to specific reactions, e.g. `reaction_list=["suzuki", "amide_coupling"]`.
+- **Reaction Selection**: All 37 available reaction types are used by default. Pass a custom list to restrict enumeration to specific reactions, e.g. `reaction_list=["suzuki", "amide_coupling"]`.
 - **Result Format**: `ReactionResult` objects with `reactant_a`, `reactant_b` (sorted alphabetically by default, or in input order with `sort_reactants=False`), `reaction_name`, and `products` (canonical SMILES).
 
 > **Note on RDKit logging.** Importing `smartreact` silences RDKit's C++ log channel (`rdApp.*`) process-wide via `RDLogger.DisableLog`. This keeps batch enumeration from flooding stderr when parsing unreliable inputs, but it also mutes RDKit warnings produced by *other* code in the same process. If you need RDKit's warnings, re-enable them after import with `RDLogger.EnableLog("rdApp.*")`.
