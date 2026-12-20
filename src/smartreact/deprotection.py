@@ -4,9 +4,18 @@ Use :func:`deprotect_smiles` as a **post-enumeration** step: enumerate
 reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
-The rule set combines the 25 built-in RDKit ``rdDeprotect`` rules with 13
-custom rules for thiol, carboxylic-acid ester, additional amine and
-additional alcohol protecting groups that are common in vendor catalogues.
+The default rule set combines 23 of the 25 built-in RDKit ``rdDeprotect``
+rules with 13 custom rules for thiol, carboxylic-acid ester, additional amine
+and additional alcohol protecting groups that are common in vendor catalogues.
+
+The two built-in N-acyl rules, N-acetyl (``Ac``) and N-benzoyl (``Bz``), are
+left out by default.  After enumeration they cannot tell a protecting group
+from an amide that the reaction has just formed, so they would undo
+``amide_coupling`` products made from acetic or benzoic acids (for example
+``CCNC(C)=O`` would become ``CCN``).  N-acetyl and N-benzoyl groups in
+building blocks are also usually permanent substituents rather than
+protecting groups.  Use ``get_deprotections(include_n_acyl=True)`` to get them
+back.
 
 Example::
 
@@ -119,27 +128,51 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
     ),
 )
 
+# Built-in rules, as (deprotection_class, abbreviation), whose "protecting group"
+# is an ordinary amide: N-acetyl and N-benzoyl.  Applied after enumeration they
+# would cleave amide bonds that the reaction has just formed.
+N_ACYL_RULES: frozenset[tuple[str, str]] = frozenset({("amine", "Ac"), ("amine", "Bz")})
+
 
 def get_deprotections(
     include_custom: bool = True,
+    include_n_acyl: bool = False,
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
     The list starts with the 13 smartreact custom rules (when
-    *include_custom* is True) followed by the 25 RDKit built-in rules.
+    *include_custom* is True), followed by the RDKit built-in rules.
     Custom rules run first so that multi-step protecting groups (e.g. Acm)
     are removed before a built-in rule can partially match them.
+
+    Parameters
+    ----------
+    include_custom : bool, default True
+        Prepend the smartreact custom rules.
+    include_n_acyl : bool, default False
+        Keep RDKit's N-acetyl and N-benzoyl amine rules (:data:`N_ACYL_RULES`).
+        They are off by default because they also remove amides formed by
+        the enumerated reaction, e.g. ``amide_coupling`` with acetic or
+        benzoic acids.  Turn them on only when such groups really are
+        protecting groups to remove.
 
     Returns
     -------
     list[rdDeprotect.DeprotectData]
+        25 built-in rules with ``include_n_acyl=True``, otherwise 23; plus
+        13 custom rules when *include_custom* is True.
     """
-    builtin = list(rdDeprotect.GetDeprotections())
+    builtin = [
+        d
+        for d in rdDeprotect.GetDeprotections()
+        if include_n_acyl or (d.deprotection_class, d.abbreviation) not in N_ACYL_RULES
+    ]
     if not include_custom:
         return builtin
     # Custom rules first: e.g. Acm (thiol) must fire before the built-in Ac
-    # (acetamide amine) rule, which would strip the NHC(=O)CH3 part of the
-    # Acm group and leave an unrecognised S-CH2-NH2 fragment.
+    # (acetamide amine) rule, when that rule is enabled, which would strip the
+    # NHC(=O)CH3 part of the Acm group and leave an unrecognised S-CH2-NH2
+    # fragment.
     return list(_CUSTOM_DEPROTECTIONS) + builtin
 
 
@@ -155,14 +188,17 @@ def deprotect_smiles(
 
     Uses the RDKit ``rdDeprotect`` module with the built-in rules plus
     smartreact's custom rules for thiol, carboxylic-acid ester, additional
-    amine and additional alcohol protecting groups.
+    amine and additional alcohol protecting groups.  By default, amides
+    such as N-acetyl and N-benzoyl are not cleaved (see
+    :func:`get_deprotections`).
 
     Parameters
     ----------
     smiles : str
         Input SMILES string.
     deprotections : sequence of DeprotectData, optional
-        Custom rule set.  *None* (default) uses :func:`get_deprotections`.
+        Rule set to apply.  *None* (default) uses :func:`get_deprotections`
+        with its defaults.
 
     Returns
     -------
@@ -182,4 +218,4 @@ def deprotect_smiles(
     return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
 
 
-__all__ = ["deprotect_smiles", "get_deprotections"]
+__all__ = ["N_ACYL_RULES", "deprotect_smiles", "get_deprotections"]

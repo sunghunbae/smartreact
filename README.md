@@ -244,9 +244,12 @@ that survive reaction conditions. The recommended workflow is:
 2. **Deprotect** the products afterwards to unmask the final functional groups
 
 `deprotect_smiles` lives in its own `smartreact.deprotection` module (also
-available from the package root) and uses the 25 built-in RDKit `rdDeprotect`
-rules plus 13 custom rules for thiol, carboxylic-acid ester, and additional
-amine/alcohol groups.
+available from the package root) and uses 23 of the 25 built-in RDKit
+`rdDeprotect` rules plus 13 custom rules for thiol, carboxylic-acid ester, and
+additional amine/alcohol groups. The built-in N-acetyl and N-benzoyl amine
+rules are left out by default because they would also cleave amides formed by
+the enumerated reaction (e.g. `amide_coupling` with acetic or benzoic acid);
+use `get_deprotections(include_n_acyl=True)` to turn them back on.
 
 ```python
 from smartreact import ReactionEnumerator, deprotect_smiles, get_deprotections
@@ -281,6 +284,67 @@ The custom rules cover protecting groups absent from RDKit's defaults:
 | Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
 
 See the [examples/preprocessing_pipeline](examples/preprocessing_pipeline.ipynb) notebook for a full walkthrough.
+
+#### Multi-Step Pipelines (`ReactionPipeline`)
+
+`smartreact.pipeline` chains reaction, deprotection and filter steps on named
+building-block libraries and keeps the provenance of every product.
+
+* `BBLibrary` reads a `{canonical_smiles: name}` library from an SDF file
+  (names from any SDF property) or, with `BBLibrary.from_smiles()`, from a
+  `.smi` file. `.clean()` returns a cleaned copy.
+* `ReactionPipeline` runs the steps. Each step returns a **new** pipeline, so
+  intermediate results can be reused and inputs are never modified. The
+  products of one `react()` step are the first reactants of the next.
+
+```python
+import logging
+
+from rdkit import Chem
+from smartreact.pipeline import BBLibrary, ReactionPipeline
+
+logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
+
+if __name__ == "__main__":  # required in scripts when n_cores > 1
+    acids = BBLibrary("/data/bb/acids.sdf", name_property="ID").clean("acids")
+    amines = BBLibrary.from_smiles("/data/bb/amines.smi").clean("amines")
+
+    result = (
+        ReactionPipeline(acids)
+        .react(amines, reaction_list=["amide_coupling"])  # acids x amines
+        .deprotect()   # e.g. Boc removed from the amide products
+        .unique()      # one record per deprotected structure
+        .react(amines, reaction_list=["snar_amine"], n_cores=8)
+        .deprotect()
+        .unique()
+        .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
+                name="heavy_atoms<=35")
+        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, ...
+        .write_smi("/data/out/products.smi")
+    )
+    print(result)          # ReactionPipeline(n=..., records=..., steps=...)
+    print(result.history)  # ['react(amide_coupling)', 'deprotect', 'unique', ...]
+    library = result.to_dict()  # {smiles: name}
+```
+
+Product names join the reactant names, e.g. `FNic_BocPip_morpholine` for the
+product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
+
+| Method | What it does |
+| --- | --- |
+| `react(partner, reaction_list, *, n_cores, unique=True, ...)` | Enumerate current library x `partner`; keeps one record per product unless `unique=False` |
+| `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
+| `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
+| `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
+| `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
+| `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
+| `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary.from_smiles()` |
+| `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
+
+The output methods return the same pipeline, so they can sit anywhere in the
+chain. Use absolute output paths; relative ones log a warning. See the
+[examples/reaction_pipeline](examples/reaction_pipeline.ipynb) notebook for a
+runnable walkthrough.
 
 #### Preprocessing Molecule Libraries
 

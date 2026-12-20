@@ -1,307 +1,911 @@
+"""Fluent, multi-step reaction enumeration on named building-block libraries.
+
+This module provides:
+
+* :class:`BBLibrary` -- a read-only ``{canonical_smiles: name}`` mapping of
+  building blocks, usually read from an SDF file.
+* :class:`ProductRecord` -- the provenance of one enumerated product.
+* :class:`ReactionPipeline` -- a fluent (method-chaining) workflow that runs a
+  sequence of reaction, deprotection and filter steps on a library, keeps the
+  provenance of every product, and writes the result to CSV or SMILES files.
+
+Every pipeline step returns a **new** :class:`ReactionPipeline`; the receiver
+and all inputs are never modified, so intermediate states can be reused.
+
+Example
+-------
+::
+
+    from smartreact.pipeline import BBLibrary, ReactionPipeline
+
+    if __name__ == "__main__":  # required when n_cores > 1 (spawn/forkserver)
+        amines = BBLibrary("/data/bb/amines.sdf", name_property="ID").clean("amines")
+
+        result = (
+            ReactionPipeline({"OC(=O)c1ccc(F)nc1": "core"})
+            .react(amines, reaction_list=["amide_coupling"])
+            .deprotect()
+            .react(amines, reaction_list=["snar_amine"], n_cores=8)
+            .deprotect()
+            .write_csv("/data/out/products.csv")
+            .write_smi("/data/out/products.smi")
+        )
+        print(len(result), result.history)
+
+The module does not configure logging; call :func:`logging.basicConfig` in your
+script or notebook to see the progress messages (logger ``smartreact.pipeline``).
+"""
+
+from __future__ import annotations
+
 import csv
 import logging
-import os
-import sys
-import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 from rdkit import Chem
 from rdkit.Chem import QED, Descriptors, rdMolDescriptors
 
-from smartreact import (
-    KeyGenerator,
-    ReactionEnumerator,
-    clean_smiles,
-    deprotect_smiles,
-    get_deprotections,
-    preprocess_smiles,
-)
+from .cleaning import clean_smiles
+from .deprotection import deprotect_smiles, get_deprotections
+from .enumerator import ReactionEnumerator
+from .keygen import KeyGenerator
+from .preprocessing import preprocess_smiles
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-    stream=sys.stdout,
-    force=True,
-)
-
-log = logging.getLogger("two_step")
-
-
-from copy import deepcopy
-from typing import Self, Any, Callable
+__all__ = [
+    "CSV_COLUMNS",
+    "PROPERTY_COLUMNS",
+    "BBLibrary",
+    "ProductRecord",
+    "ReactionPipeline",
+    "compute_properties",
+]
 
 logger = logging.getLogger(__name__)
 
+#: Molecular-property columns appended to every CSV row, in this order.
+PROPERTY_COLUMNS: tuple[str, ...] = ("mw", "heavy_atoms", "rotatable_bonds", "tpsa", "qed")
 
-class BBLibrary:
-    """A simple wrapper for building-block libraries with SMILES and names."""
-    def __init__(self, sdf_path: str, name_property: str = "_Name", fallback_prefix: str = "mol") -> None:
-        """Read an SDF file and return ``{canonical_smiles: name}``.
+#: Full CSV header written by :meth:`ReactionPipeline.write_csv`.
+CSV_COLUMNS: tuple[str, ...] = (
+    "name",
+    "reactant_a",
+    "reactant_a_name",
+    "reactant_b",
+    "reactant_b_name",
+    "reaction_name",
+    "product",
+    "deprotected",
+    *PROPERTY_COLUMNS,
+)
+
+
+def compute_properties(smiles: str) -> list[float | int | str]:
+    """Compute the :data:`PROPERTY_COLUMNS` descriptors for one SMILES.
+
+    Parameters
+    ----------
+    smiles : str
+        Molecule to describe.
+
+    Returns
+    -------
+    list
+        ``[MW, heavy atoms, rotatable bonds, TPSA, QED]``.  MW and TPSA are
+        rounded to 2 decimals, QED to 3.  If the SMILES cannot be parsed or
+        a descriptor fails, a warning is logged and a list of empty strings
+        is returned so the caller can still write (and count) the row.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        logger.warning("Property calculation skipped (unparseable SMILES): %s", smiles)
+        return [""] * len(PROPERTY_COLUMNS)
+    try:
+        return [
+            round(Descriptors.MolWt(mol), 2),  # type: ignore[attr-defined]
+            mol.GetNumHeavyAtoms(),
+            rdMolDescriptors.CalcNumRotatableBonds(mol),
+            round(rdMolDescriptors.CalcTPSA(mol), 2),
+            round(QED.qed(mol), 3),
+        ]
+    except Exception as exc:  # RDKit descriptor errors are untyped; logged, never silent
+        logger.warning("Property calculation failed for %s: %s", smiles, exc)
+        return [""] * len(PROPERTY_COLUMNS)
+
+
+def _prepare_output(path: str | Path) -> Path:
+    """Resolve *path* to an absolute file path and create its parent folder.
+
+    A relative path is resolved against the current working directory and a
+    warning is logged, because that location is rarely the intended one.
+    """
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        logger.warning("Relative output path %r resolved against the working directory", str(path))
+    p = p.resolve()
+    if p.is_dir():
+        raise IsADirectoryError(f"Output path is a directory, expected a file: {p}")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+@dataclass(frozen=True)
+class ProductRecord:
+    """Provenance of one product from one :meth:`ReactionPipeline.react` step.
+
+    Attributes
+    ----------
+    name : str
+        Compound name, ``f"{reactant_a_name}{sep}{reactant_b_name}"``.
+    reactant_a, reactant_a_name : str
+        SMILES and name of the reactant from the pipeline's current library.
+    reactant_b, reactant_b_name : str
+        SMILES and name of the reactant from the partner library.
+    reaction_name : str
+        Name of the reaction template that produced the product.
+    product : str
+        Product SMILES as returned by the enumerator.
+    deprotected : str
+        Product SMILES after :meth:`ReactionPipeline.deprotect`, or ``""``
+        if no protecting group was removed.
+    """
+
+    name: str
+    reactant_a: str
+    reactant_a_name: str
+    reactant_b: str
+    reactant_b_name: str
+    reaction_name: str
+    product: str
+    deprotected: str = ""
+
+    @property
+    def final(self) -> str:
+        """The final structure: ``deprotected`` if set, otherwise ``product``."""
+        return self.deprotected or self.product
+
+
+def _build_library(
+    entries: Iterable[tuple[str, Chem.Mol | None, str]],
+    source: str,
+    fallback_prefix: str,
+) -> dict[str, str]:
+    """Turn ``(location, mol_or_None, name)`` entries into ``{canonical_smiles: name}``.
+
+    Unparseable or empty molecules are skipped with a warning, missing names
+    are generated as ``"{fallback_prefix}_{n}"``, and duplicate SMILES keep
+    the first name.  A summary with all counts is logged at INFO level.
+    """
+    library: dict[str, str] = {}
+    auto_idx = n_failed = n_dup = 0
+    for where, mol, raw_name in entries:
+        smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) if mol is not None else ""
+        if not smi:
+            n_failed += 1
+            logger.warning("Skipping %s in %s: no valid molecule", where, source)
+            continue
+        name = raw_name.strip()
+        if not name:
+            auto_idx += 1
+            name = f"{fallback_prefix}_{auto_idx}"
+        if smi in library:
+            n_dup += 1
+            logger.debug(
+                "Duplicate SMILES %s: keeping '%s', discarding '%s'", smi, library[smi], name
+            )
+            continue
+        library[smi] = name
+    logger.info(
+        "Loaded %d molecules from %s (%d failed, %d duplicates, %d auto-named)",
+        len(library),
+        source,
+        n_failed,
+        n_dup,
+        auto_idx,
+    )
+    return library
+
+
+class BBLibrary(Mapping[str, str]):
+    """Read-only building-block library mapping ``canonical_smiles -> name``.
+
+    Behaves like a ``dict`` (``len``, iteration, ``lib[smiles]``, ``in``) and
+    can be passed directly to :class:`ReactionPipeline` or
+    :meth:`ReactionPipeline.react`.
+
+    The constructor reads an SDF file.  Use :meth:`from_smiles` for a SMILES
+    (``.smi``) file and :meth:`from_dict` for an existing mapping.
+
+    Parameters
+    ----------
+    sdf_path : str or Path
+        SDF file to read.  Molecules that RDKit cannot parse are skipped and
+        counted in a warning.
+    name_property : str, default ``"_Name"``
+        SDF property holding the building-block name.  ``"_Name"`` reads the
+        title line of each SDF record.
+    fallback_prefix : str, default ``"mol"``
+        Prefix for generated names when the property is missing or empty:
+        ``"{prefix}_1"``, ``"{prefix}_2"``, ...
+
+    Notes
+    -----
+    SMILES are canonical and isomeric.  When two records give the same
+    SMILES, the first name is kept and the duplicate is logged.
+    """
+
+    def __init__(
+        self,
+        sdf_path: str | Path,
+        name_property: str = "_Name",
+        fallback_prefix: str = "mol",
+    ) -> None:
+        path = Path(sdf_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"SDF file not found: {path}")
+        supplier = Chem.SDMolSupplier(str(path), sanitize=True, removeHs=True)
+        entries = (
+            (
+                f"record {i}",
+                mol,
+                mol.GetProp(name_property)
+                if mol is not None and mol.HasProp(name_property)
+                else "",
+            )
+            for i, mol in enumerate(supplier)
+        )
+        self._library = _build_library(
+            entries, f"{path} (property={name_property!r})", fallback_prefix
+        )
+
+    @classmethod
+    def from_smiles(
+        cls,
+        smi_path: str | Path,
+        *,
+        delimiter: str | None = None,
+        smiles_column: int = 0,
+        name_column: int | None = 1,
+        header: bool = False,
+        fallback_prefix: str = "mol",
+    ) -> BBLibrary:
+        """Read a SMILES (``.smi``) file, one molecule per line.
+
+        Blank lines and lines starting with ``#`` are skipped.  Molecules
+        that RDKit cannot parse, and lines without a SMILES column, are
+        skipped and counted in a warning.  Files written by
+        :meth:`ReactionPipeline.write_smi` can be read back with the same
+        ``delimiter`` and ``header`` settings.
 
         Parameters
         ----------
-        sdf_path : str
-            Path to the SDF file.
-        name_property : str
-            SDF property to use as building-block name.
-            ``"_Name"`` reads the molecule title line in the SDF header.
-        fallback_prefix : str
-            Prefix for auto-generated names when the property is missing.
-            Auto-names are ``"{prefix}_1"``, ``"{prefix}_2"``, etc.
+        smi_path : str or Path
+            SMILES file to read.
+        delimiter : str, optional
+            Column separator.  None (default) splits on any run of whitespace.
+            In that mode, when the name column comes after the SMILES column,
+            the name is the rest of the line, so names may contain spaces.
+        smiles_column : int, default 0
+            Zero-based index of the SMILES column.
+        name_column : int or None, default 1
+            Zero-based index of the name column.  None, a missing column, or an
+            empty value gives a generated name.
+        header : bool, default False
+            The first non-blank, non-comment line is a title line to skip.
+        fallback_prefix : str, default ``"mol"``
+            Prefix for generated names: ``"{prefix}_1"``, ``"{prefix}_2"``, ...
 
         Returns
         -------
-        dict[str, str]
-            ``{canonical_smiles: name}``.  Duplicate SMILES (after
-            canonicalization) keep the first name.
-        """
-        supplier = Chem.SDMolSupplier(str(sdf_path), sanitize=True, removeHs=True)
-        library: dict[str, str] = {}
-        auto_idx = 0
-        for i, mol in enumerate(supplier):
-            if mol is None:
-                log.warning("Skipping molecule %d in %s: parse failed.", i, sdf_path)
-                continue
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-            if not smi:
-                continue
-            name = ""
-            if mol.HasProp(name_property):
-                name = mol.GetProp(name_property).strip()
-            if not name:
-                auto_idx += 1
-                name = f"{fallback_prefix}_{auto_idx}"
-            if smi in library:
-                log.warning(
-                    "Duplicate SMILES %s: keeping '%s', discarding '%s'",
-                    smi, library[smi], name,
-                )
-                continue
-            library[smi] = name
-        log.info(
-            "Loaded %d molecules from %s (property='%s')",
-            len(library), sdf_path, name_property,
-        )
-        self._library = deepcopy(library)
+        BBLibrary
+            ``{canonical_smiles: name}``; when two lines give the same
+            molecule, the first name is kept.
 
+        Raises
+        ------
+        FileNotFoundError
+            If *smi_path* is not a file.
+        ValueError
+            If a column index is negative, both indices are the same, or
+            *delimiter* is an empty string.
+        """
+        if smiles_column < 0 or (name_column is not None and name_column < 0):
+            raise ValueError("Column indices must be >= 0")
+        if name_column == smiles_column:
+            raise ValueError("smiles_column and name_column must differ")
+        if delimiter == "":
+            raise ValueError("delimiter must be a non-empty string or None")
+        path = Path(smi_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"SMILES file not found: {path}")
+        n_cols = max(smiles_column, name_column if name_column is not None else 0)
+
+        def _entries() -> Iterator[tuple[str, Chem.Mol | None, str]]:
+            skip_header = header
+            with path.open(encoding="utf-8") as fh:
+                for lineno, raw in enumerate(fh, start=1):
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if skip_header:
+                        skip_header = False
+                        continue
+                    if delimiter is None:
+                        parts = line.split(None, n_cols)
+                    else:
+                        parts = [p.strip() for p in line.split(delimiter)]
+                    smi = parts[smiles_column] if smiles_column < len(parts) else ""
+                    if delimiter is None and smi:
+                        smi = smi.split()[0]  # SMILES column took the rest of the line
+                    name = ""
+                    if name_column is not None and name_column < len(parts):
+                        name = parts[name_column]
+                    mol = Chem.MolFromSmiles(smi) if smi else None
+                    yield f"line {lineno}", mol, name
+
+        return cls.from_dict(_build_library(_entries(), str(path), fallback_prefix))
+
+    @classmethod
+    def from_dict(cls, library: Mapping[str, str]) -> BBLibrary:
+        """Build a library from an existing ``{smiles: name}`` mapping (copied as-is)."""
+        obj = cls.__new__(cls)
+        obj._library = dict(library)
+        return obj
+
+    def __getitem__(self, smiles: str) -> str:
+        return self._library[smiles]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._library)
+
+    def __len__(self) -> int:
+        return len(self._library)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(n={len(self)})"
 
     def get_smiles(self) -> list[str]:
-        """Returns a list of SMILES strings in the library."""
-        return list(self._library.keys())
+        """Return the SMILES in insertion order."""
+        return list(self._library)
 
     def get_names(self) -> list[str]:
-        """Returns a list of names corresponding to the SMILES."""
+        """Return the names, in the same order as :meth:`get_smiles`."""
         return list(self._library.values())
 
     def get_library(self) -> dict[str, str]:
-        """Returns the internal dictionary of {smiles: name}."""
-        return deepcopy(self._library)
+        """Return a copy of the ``{smiles: name}`` dictionary."""
+        return dict(self._library)
 
-    def clean(self, label: str = "library") -> None:
-        """Clean SMILES and return ``{cleaned_smiles: name}``.
+    def clean(self, label: str = "library") -> BBLibrary:
+        """Return a new, cleaned library; this one is left unchanged.
 
-        Uses ``clean_smiles()`` (salt strip, normalize, neutralize).
-        If two raw SMILES clean to the same canonical form, the first
-        name is kept.  Unparseable molecules are dropped with a warning.
+        Each SMILES goes through :func:`~smartreact.clean_smiles` (salt
+        stripping, normalization, neutralization).  Molecules that fail are
+        dropped and counted; when several SMILES clean to the same structure,
+        the first name is kept.
+
+        Parameters
+        ----------
+        label : str
+            Name used in log messages.
         """
         cleaned: dict[str, str] = {}
-        n_failed = 0
+        n_failed = n_dup = 0
         for smi, name in self._library.items():
             c = clean_smiles(smi)
             if c is None:
                 n_failed += 1
-                log.warning("Dropped unparseable %s '%s': %s", label, name, smi)
+                logger.warning("Dropped unparseable %s '%s': %s", label, name, smi)
                 continue
             if c in cleaned:
-                log.debug(
-                    "Duplicate after cleaning in %s: '%s' and '%s' → same SMILES",
-                    label, cleaned[c], name,
+                n_dup += 1
+                logger.debug(
+                    "Duplicate after cleaning in %s: '%s' and '%s'", label, cleaned[c], name
                 )
                 continue
             cleaned[c] = name
-        if n_failed:
-            log.info("%s: %d/%d molecules failed cleaning", label, n_failed, len(self._library))
-        log.info("%s: %d → %d unique after cleaning", label, len(self._library), len(cleaned))
-        self._library = cleaned
+        logger.info(
+            "%s: %d -> %d unique after cleaning (%d failed, %d merged)",
+            label,
+            len(self._library),
+            len(cleaned),
+            n_failed,
+            n_dup,
+        )
+        return type(self).from_dict(cleaned)
 
 
 class ReactionPipeline:
-    """A fluent workflow class for processing reaction data sequentially.
+    """Fluent workflow for a sequence of reactions on a named library.
 
-    Example usage:
-    -------------
-        raw_data = [1, -2, 3, 4, -5, 6]
+    The pipeline holds a *library* ``{smiles: name}`` and, after a
+    :meth:`react` step, the :class:`ProductRecord` of every product of that
+    step.  Each step returns a new pipeline whose library is the output of
+    the step, so reactions can be chained: the products of one
+    :meth:`react` (after an optional :meth:`deprotect`) are the ``A``
+    reactants of the next.
 
-        result = (
-            ReactionPipeline(raw_data)
-            .filter_items(lambda x: x > 0)
-            .transform(lambda x: x * 10)
-            .pipe(lambda items: sum(items), name="sum_all")
-            .collect()
-        )
+    Parameters
+    ----------
+    library : Mapping[str, str]
+        Starting ``{smiles: name}`` molecules, e.g. a :class:`BBLibrary` or a
+        plain dict.  SMILES are canonicalized; unparseable ones are dropped
+        and counted in a warning.  The mapping is copied, never modified.
 
-        print(result)  # Output: 140
+    Examples
+    --------
+    >>> p = (
+    ...     ReactionPipeline({"OC(=O)c1ccccc1": "BzOH"})
+    ...     .react({"NCC": "EtNH2"}, reaction_list=["amide_coupling"])
+    ... )  # doctest: +SKIP
+    >>> p.to_dict()  # doctest: +SKIP
+    {'CCNC(=O)c1ccccc1': 'BzOH_EtNH2'}
+
+    Notes
+    -----
+    :meth:`react` with ``n_cores > 1`` starts process pools.  Under the
+    ``spawn``/``forkserver`` start methods, run it from a notebook or behind
+    an ``if __name__ == "__main__":`` guard.
     """
 
-    def __init__(self, data: Any, *, copy_on_step: bool = True) -> None:
-        self._reactant_lib = deepcopy(data) if copy_on_step else data
-        self._copy_on_step = copy_on_step
-        self._history: list[str] = []
-        self._self._property_columns = ["mw", "heavy_atoms", "rotatable_bonds", "tpsa", "qed"]
+    def __init__(self, library: Mapping[str, str]) -> None:
+        if not isinstance(library, Mapping):
+            raise TypeError(f"library must be a Mapping[str, str], got {type(library).__name__}")
+        canonical: dict[str, str] = {}
+        n_failed = n_dup = 0
+        for smi, name in library.items():
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                n_failed += 1
+                logger.warning("Dropped unparseable input '%s': %s", name, smi)
+                continue
+            can = Chem.MolToSmiles(mol)
+            if can in canonical:
+                n_dup += 1
+                continue
+            canonical[can] = str(name)
+        if n_failed or n_dup:
+            logger.warning(
+                "Input library: %d unparseable, %d duplicate SMILES dropped", n_failed, n_dup
+            )
+        self._library: dict[str, str] = canonical
+        self._records: tuple[ProductRecord, ...] = ()
+        self._history: tuple[str, ...] = ()
+        self._keys: dict[str, set[str]] = {}
 
+    # ------------------------------------------------------------------ #
+    # internals
+    # ------------------------------------------------------------------ #
+    def _next(
+        self,
+        step: str,
+        library: dict[str, str],
+        records: tuple[ProductRecord, ...] | None = None,
+        keys: dict[str, set[str]] | None = None,
+    ) -> ReactionPipeline:
+        """Return a new pipeline holding *library* with *step* appended to the history.
 
-    def _next_state(self, new_data: Any, step_name: str) -> Self:
-        """Helper to manage immutability and audit logging between steps."""
-        next_instance = self.__class__(new_data, copy_on_step=self._copy_on_step)
-        next_instance._history = [*self._history, step_name]
-        return next_instance
+        If *records* is None, the current records are kept for the products
+        whose final structure is still in *library*.  *library* must be a
+        fresh dict owned by the new pipeline.
+        """
+        new = type(self).__new__(type(self))
+        new._library = library
+        if records is None:
+            records = tuple(r for r in self._records if r.final in library)
+        new._records = records
+        new._history = (*self._history, step)
+        new._keys = self._keys if keys is None else keys
+        logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
+        return new
 
-    # --- Transformation Steps (Return Self) ---
+    # ------------------------------------------------------------------ #
+    # steps (each returns a new pipeline)
+    # ------------------------------------------------------------------ #
+    def filter(
+        self, predicate: Callable[[str, str], bool], name: str = "filter"
+    ) -> ReactionPipeline:
+        """Keep only the molecules for which ``predicate(smiles, name)`` is true.
 
-    def filter_items(self, predicate: Callable[[Any], bool]) -> Self:
-        """Filters internal data based on a condition."""
-        logger.debug("Running step: filter_items")
-        filtered = [item for item in self._reactant_lib if predicate(item)]
-        return self._next_state(filtered, "filter_items")
+        Records whose final structure is removed are dropped as well.
 
-    def deprotect(self, deprot_rules: list | None = None) -> Self:
-        """Applies deprotection rules to each SMILES in the data."""
-        logger.debug("Running step: deprotect")
-        if deprot_rules is None:
-            return self._next_state(self._reactant_lib, "deprotect (skipped)")
-        deprotected = [
-            deprotect_smiles(smi, deprotections=deprot_rules) or smi
-            for smi in self._reactant_lib
-        ]
-        return self._next_state(deprotected, "deprotect")
+        Parameters
+        ----------
+        predicate : callable
+            ``predicate(smiles, name) -> bool``.
+        name : str
+            Label recorded in :attr:`history`.
+        """
+        kept = {s: n for s, n in self._library.items() if predicate(s, n)}
+        logger.info("%s: kept %d of %d molecules", name, len(kept), len(self._library))
+        return self._next(name, kept)
 
-    def react(self, reactant: dict[str, str], reaction_list: list[str], n_cores: int = -1, chunk_size: int = 1000, parallel: bool = True) -> Self:
-        """Applies a function to each item in the data."""
-        logger.debug("Running step: transform")
-        
-        # Precompute functional-group keys once for all molecules
-        all_smiles = list(dict.fromkeys(list(self._reactant_lib) + list(reactant)))
-        with KeyGenerator(n_cores=n_cores) as keygen:
-            precomputed_keys = preprocess_smiles(all_smiles, keygen)
-        log.info("Precomputed keys for %d unique molecules", len(precomputed_keys))
+    def unique(self) -> ReactionPipeline:
+        """Keep one product record per final structure.
 
-        def _pairs() -> Iterator[tuple[str, str]]:
-            for a_smi in self._reactant_lib:
-                for b_smi in reactant:
-                    yield (a_smi, b_smi)
+        Records are compared by :attr:`ProductRecord.final` (the deprotected
+        SMILES if set, otherwise the product), and the first record of each
+        structure is kept.  Use it after :meth:`deprotect`, where products
+        that differed only by a protecting group become the same molecule,
+        e.g. the products of Boc-piperazine and piperazine.
 
-        total = len(self._reactant_lib) * len(reactant)
-        log.info(
-            "%d × %d = %s pairs  (chunk_size=%d, parallel=%s)", 
-            len(self._reactant_lib), len(reactant),
-            f"{total:,}", chunk_size, parallel,
+        The library is already unique by SMILES and is not changed.  Before
+        any :meth:`react` step there are no records and nothing is removed.
+
+        Returns
+        -------
+        ReactionPipeline
+            A new pipeline; the number of removed records is logged.
+        """
+        seen: set[str] = set()
+        kept: list[ProductRecord] = []
+        for r in self._records:
+            if r.final not in seen:
+                seen.add(r.final)
+                kept.append(r)
+        logger.info(
+            "unique: kept %d of %d records (%d duplicates removed)",
+            len(kept),
+            len(self._records),
+            len(self._records) - len(kept),
         )
+        return self._next("unique", dict(self._library), tuple(kept))
 
-        with ReactionEnumerator(reaction_list=reaction_list, n_cores=n_cores) as enum2:
-            for result in enum2.enumerate_pairs_lazy(
-                pairs=_pairs(),
+    def deprotect(self, deprotections: Iterable[object] | None = None) -> ReactionPipeline:
+        """Remove protecting groups from every molecule and product record.
+
+        Parameters
+        ----------
+        deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
+            Rules to apply.  None (default) uses
+            :func:`~smartreact.get_deprotections` (RDKit built-ins plus
+            smartreact's custom rules).
+
+        Notes
+        -----
+        Molecules that RDKit cannot process keep their original SMILES; they
+        are counted and logged.  Molecules that become identical after
+        deprotection are merged in the library (first name kept), while every
+        record keeps its own row with the ``deprotected`` field filled in.
+        Chain :meth:`unique` to keep one record per deprotected structure.
+        """
+        rules = get_deprotections() if deprotections is None else list(deprotections)
+        cache: dict[str, str | None] = {}
+        n_failed = 0
+
+        def _final(smi: str) -> str:
+            nonlocal n_failed
+            if smi not in cache:
+                out = deprotect_smiles(smi, deprotections=rules)  # type: ignore[arg-type]
+                if out is None:
+                    n_failed += 1
+                    logger.warning("Deprotection failed, keeping original: %s", smi)
+                cache[smi] = out
+            return cache[smi] or smi
+
+        library: dict[str, str] = {}
+        n_changed = n_merged = 0
+        for smi, name in self._library.items():
+            out = _final(smi)
+            n_changed += out != smi
+            if out in library:
+                n_merged += 1
+                continue
+            library[out] = name
+
+        records = []
+        for r in self._records:
+            out = _final(r.final)
+            records.append(replace(r, deprotected=out if out != r.product else ""))
+
+        logger.info(
+            "deprotect: %d of %d molecules changed, %d merged, %d failed",
+            n_changed,
+            len(self._library),
+            n_merged,
+            n_failed,
+        )
+        return self._next("deprotect", library, tuple(records))
+
+    def react(
+        self,
+        partner: Mapping[str, str],
+        reaction_list: str | Iterable[str] = "all",
+        *,
+        custom_reactions: Mapping[str, str] | None = None,
+        n_cores: int = 1,
+        parallel: bool | None = None,
+        chunk_size: int = 1000,
+        name_sep: str = "_",
+        unique: bool = True,
+    ) -> ReactionPipeline:
+        """Enumerate all ``current library x partner`` pairs.
+
+        The products become the library of the returned pipeline (named
+        ``f"{a_name}{name_sep}{b_name}"``) and a :class:`ProductRecord` is
+        stored for each product.
+
+        The same product SMILES often comes from more than one route: both
+        orientations of a pair when the two libraries overlap (``A_B`` and
+        ``B_A``), several reactions for one pair (e.g. ``B-H`` and
+        ``snar_amine``), or several templates of one reaction.  With
+        ``unique=True`` (default) only the first record of each product is
+        kept and the number of dropped duplicates is logged.  The library
+        always holds each product once, under the name of its first record.
+
+        Parameters
+        ----------
+        partner : Mapping[str, str]
+            ``{smiles: name}`` of the second reactant (e.g. a cleaned
+            :class:`BBLibrary`).  SMILES are used as given, so they should
+            be canonical.
+        reaction_list : "all" or iterable of str
+            Reaction names passed to :class:`~smartreact.ReactionEnumerator`.
+        custom_reactions : Mapping[str, str], optional
+            Extra ``{name: reaction_smarts}`` templates.
+        n_cores : int
+            Worker processes for key generation and enumeration; ``-1`` uses
+            all CPUs.  Default 1 (no process pool).
+        parallel : bool, optional
+            Use the process pool for enumeration.  Default: ``n_cores != 1``.
+        chunk_size : int
+            Pairs per enumeration chunk; bounds peak memory.
+        name_sep : str
+            Separator between the two reactant names in product names.
+        unique : bool, default True
+            Keep one record per unique product SMILES, the first one
+            enumerated.  False keeps one record per route, so
+            :meth:`write_csv` writes every reaction and pair that gives the
+            product.
+
+        Notes
+        -----
+        Products are compared by the SMILES the enumerator returns, which
+        are canonical.  Functional-group keys are computed once per unique SMILES and cached
+        on the pipeline, so a partner library reused in later steps is not
+        classified again.  Pairs are generated lazily.
+        """
+        library_a = self._library
+        library_b = dict(partner)
+        if isinstance(reaction_list, str):
+            label = f"react({reaction_list})"
+        else:
+            reaction_list = list(reaction_list)
+            label = f"react({', '.join(reaction_list)})"
+        if custom_reactions:
+            label = label[:-1] + f"; custom: {', '.join(custom_reactions)})"
+        if parallel is None:
+            parallel = n_cores != 1
+        if not library_a or not library_b:
+            logger.warning(
+                "%s: empty input (%d x %d); no products", label, len(library_a), len(library_b)
+            )
+            return self._next(label, {}, ())
+
+        keys = self._keys
+        missing = [s for s in dict.fromkeys([*library_a, *library_b]) if s not in keys]
+        if missing:
+            keys = dict(keys)
+            with KeyGenerator(n_cores=n_cores) as keygen:
+                keys.update(preprocess_smiles(missing, keygen))
+            logger.info(
+                "Computed keys for %d new molecules (%d cached)", len(missing), len(self._keys)
+            )
+
+        total = len(library_a) * len(library_b)
+        logger.info(
+            "%s: %d x %d = %s pairs (chunk_size=%d, parallel=%s)",
+            label,
+            len(library_a),
+            len(library_b),
+            f"{total:,}",
+            chunk_size,
+            parallel,
+        )
+        pairs = ((a, b) for a in library_a for b in library_b)
+
+        records: list[ProductRecord] = []
+        products: dict[str, str] = {}
+        n_hits = n_dup = 0
+        with ReactionEnumerator(
+            reaction_list=reaction_list,
+            n_cores=n_cores,
+            custom_reactions=dict(custom_reactions) if custom_reactions else None,
+        ) as enumerator:
+            for result in enumerator.enumerate_pairs_lazy(
+                pairs=pairs,
                 parallel=parallel,
                 clean_smiles=False,
-                precomputed_keys=precomputed_keys,
+                precomputed_keys=keys,
                 chunk_size=chunk_size,
                 sort_reactants=False,
             ):
                 n_hits += 1
-                a_name = self._reactant_lib[result.reactant_a]
-                b_name = reactant[result.reactant_b]
-                compound_name = f"{a_name}_{b_name}"
-
+                a_name = library_a[result.reactant_a]
+                b_name = library_b[result.reactant_b]
+                name = f"{a_name}{name_sep}{b_name}"
                 for product in result.products:
-                    if deprot_rules is not None:
-                        final = deprotect_smiles(
-                            product, deprotections=deprot_rules,
-                        )
-                        if final is None:
-                            final = product  # keep original on parse failure
+                    if product in products:
+                        n_dup += 1
+                        if unique:
+                            continue
                     else:
-                        final = product
-                    writer.writerow([
-                        compound_name,
-                        result.reactant_a, a_name,
-                        result.reactant_b, b_name,
-                        result.reaction_name,
-                        product,
-                        final if final != product else "",
-                        *compute_properties(final),
-                    ])
-                    n_rows += 1
+                        products[product] = name
+                    records.append(
+                        ProductRecord(
+                            name=name,
+                            reactant_a=result.reactant_a,
+                            reactant_a_name=a_name,
+                            reactant_b=result.reactant_b,
+                            reactant_b_name=b_name,
+                            reaction_name=result.reaction_name,
+                            product=product,
+                        )
+                    )
 
-        log.info(
-            "Enumeration: %d hits → %d product rows → %s",
-            n_hits, n_rows, output_csv,
+        logger.info(
+            "%s: %d hits -> %d unique products, %d duplicate routes %s, %d records",
+            label,
+            n_hits,
+            len(products),
+            n_dup,
+            "dropped" if unique else "kept",
+            len(records),
         )
-        return n_hits, n_rows
+        return self._next(label, products, tuple(records), keys)
 
-        transformed = [func(item) for item in self._reactant_lib]
-        return self._next_state(transformed, "transform")
+    def pipe(
+        self,
+        step: Callable[[dict[str, str]], Mapping[str, str]],
+        name: str | None = None,
+    ) -> ReactionPipeline:
+        """Apply a custom function to the library.
 
+        Parameters
+        ----------
+        step : callable
+            ``step(library) -> Mapping[str, str]``.  It receives a copy of the
+            library, so modifying the argument does not affect this pipeline.
+        name : str, optional
+            Label recorded in :attr:`history`; defaults to ``step.__name__``.
 
-    def write_csv(self, filename: str) -> Self:
-        with open(filename, "w", newline="", encoding="utf-8") as fh:
+        Records whose final structure is not in the returned mapping are dropped.
+        """
+        label = name or getattr(step, "__name__", "pipe")
+        result = step(dict(self._library))
+        if not isinstance(result, Mapping):
+            raise TypeError(
+                f"pipe step {label!r} must return a Mapping[str, str], got {type(result).__name__}"
+            )
+        return self._next(label, dict(result))
+
+    # ------------------------------------------------------------------ #
+    # output (return self, so they can sit anywhere in the chain)
+    # ------------------------------------------------------------------ #
+    def write_csv(self, path: str | Path, *, properties: bool = True) -> ReactionPipeline:
+        """Write one row per product record (or per molecule) to a CSV file.
+
+        Columns are :data:`CSV_COLUMNS`.  After a :meth:`react` step there is
+        one row per :class:`ProductRecord`.  Before any reaction there is one
+        row per library molecule, with the SMILES in ``product`` and the
+        reactant/reaction columns empty.
+
+        Parameters
+        ----------
+        path : str or Path
+            Output file.  Prefer an absolute path; parent folders are created
+            and an existing file is overwritten.
+        properties : bool
+            Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
+            structure.  If False those columns are left empty.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged.
+        """
+        out = _prepare_output(path)
+        rows: Iterable[ProductRecord] = self._records or [
+            ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
+        ]
+        blank: list[float | int | str] = [""] * len(PROPERTY_COLUMNS)
+        prop_cache: dict[str, list[float | int | str]] = {}
+        n_rows = n_prop_failed = 0
+        with out.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
-            writer.writerow([
-                "name", 
-                "reactant_a", "reactant_a_name",
-                "reactant_b", "reactant_b_name", 
-                "reaction_name",
-                "product",
-                "deprotected",
-                *self._property_columns,  # computed on the final (deprotected) structure
-            ])
-            # TODO
+            writer.writerow(CSV_COLUMNS)
+            for r in rows:
+                props = blank
+                if properties:
+                    if r.final not in prop_cache:
+                        prop_cache[r.final] = compute_properties(r.final)
+                    props = prop_cache[r.final]
+                    n_prop_failed += props[0] == ""
+                writer.writerow(
+                    [
+                        r.name,
+                        r.reactant_a,
+                        r.reactant_a_name,
+                        r.reactant_b,
+                        r.reactant_b_name,
+                        r.reaction_name,
+                        r.product,
+                        r.deprotected,
+                        *props,
+                    ]
+                )
+                n_rows += 1
+        if n_prop_failed:
+            logger.warning("write_csv: properties missing for %d of %d rows", n_prop_failed, n_rows)
+        logger.info("write_csv: %d rows -> %s", n_rows, out)
         return self
 
+    def write_smi(
+        self, path: str | Path, *, delimiter: str = " ", header: bool = False
+    ) -> ReactionPipeline:
+        """Write the library as a SMILES file, one ``SMILES<delimiter>name`` per line.
 
-    def write_smi(self, filename: str) -> Self:
-        with open(filename, "w", encoding="utf-8") as fh:
-            for k,v in self._reactant_lib.items():
-                fh.write(f"{k} {v}\n")
+        The library holds the unique final structures (deprotected, if
+        :meth:`deprotect` was run), so the file can be read back with
+        ``rdkit.Chem.SmilesMolSupplier(path, delimiter=delimiter, titleLine=header)``.
+
+        Parameters
+        ----------
+        path : str or Path
+            Output file.  Prefer an absolute path; parent folders are created
+            and an existing file is overwritten.
+        delimiter : str
+            Column separator, a space by default.  Names that contain the
+            delimiter are written unchanged and counted in a warning, because
+            readers will split them.
+        header : bool
+            Write a ``SMILES<delimiter>Name`` title line first.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged.
+        """
+        if not delimiter or "\n" in delimiter:
+            raise ValueError(f"Invalid delimiter: {delimiter!r}")
+        out = _prepare_output(path)
+        n_ambiguous = 0
+        with out.open("w", encoding="utf-8", newline="\n") as fh:
+            if header:
+                fh.write(f"SMILES{delimiter}Name\n")
+            for smi, name in self._library.items():
+                if delimiter in name or (delimiter.isspace() and any(c.isspace() for c in name)):
+                    n_ambiguous += 1
+                fh.write(f"{smi}{delimiter}{name}\n")
+        if n_ambiguous:
+            logger.warning("write_smi: %d names contain the delimiter or whitespace", n_ambiguous)
+        logger.info("write_smi: %d molecules -> %s", len(self._library), out)
         return self
 
-    
-    def pipe(self, custom_step: Callable[[Any], Any], name: str | None = None) -> Self:
-        """Escape hatch: allows injecting arbitrary external functions into the chain."""
-        step_label = name or getattr(custom_step, "__name__", "custom_pipe")
-        logger.debug(f"Running step: {step_label}")
-        result = custom_step(self._reactant_lib)
-        return self._next_state(result, step_label)
+    # ------------------------------------------------------------------ #
+    # accessors
+    # ------------------------------------------------------------------ #
+    def to_dict(self) -> dict[str, str]:
+        """Return the current library as a new ``{smiles: name}`` dict.
 
-    # --- Terminal Operations (Return Final Output) ---
+        The dict is a copy: changing it does not affect the pipeline.
+        """
+        return dict(self._library)
 
-    def collect(self) -> Any:
-        """Terminates the chain and returns the processed data."""
-        return deepcopy(self._reactant_lib) if self._copy_on_step else self._reactant_lib
+    @property
+    def records(self) -> tuple[ProductRecord, ...]:
+        """Product records of the last :meth:`react` step (empty before any reaction)."""
+        return self._records
 
     @property
     def history(self) -> list[str]:
-        """Returns the audit trail of executed steps."""
+        """Labels of the steps applied so far, in order."""
         return list(self._history)
 
+    def __len__(self) -> int:
+        return len(self._library)
 
-    def _compute_properties(self) -> list:
-        """Return ``[MW, heavy atoms, rotatable bonds, TPSA, QED]`` for a SMILES.
-
-        Returns empty strings for every column if the SMILES cannot be parsed
-        or a descriptor fails, so the CSV row is still written (and counted).
-        """
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            log.warning("Property calculation skipped (unparseable): %s", smiles)
-            return [""] * len(self._property_columns)
-        try:
-            return [
-                round(Descriptors.MolWt(mol), 2),
-                mol.GetNumHeavyAtoms(),
-                rdMolDescriptors.CalcNumRotatableBonds(mol),
-                round(rdMolDescriptors.CalcTPSA(mol), 2),
-                round(QED.qed(mol), 3),
-            ]
-        except Exception as exc:  # report, never silently drop
-            log.warning("Property calculation failed for %s: %s", smiles, exc)
-            return [""] * len(self._property_columns)
+    def __repr__(self) -> str:
+        steps = " -> ".join(self._history) or "start"
+        return f"{type(self).__name__}(n={len(self)}, records={len(self._records)}, steps={steps})"

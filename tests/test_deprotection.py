@@ -16,11 +16,56 @@ def canon(smi: str) -> str:
 def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
-    assert len(builtin_only) == 25
-    assert len(full) == 13 + 25
+    assert len(builtin_only) == 23  # 25 built-in minus N-Ac and N-Bz
+    assert len(full) == 13 + 23
     # Custom rules first (for ordering), built-in after.
     for a, b in zip(full[13:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
+
+
+def test_n_acyl_rules_excluded_by_default_and_opt_in():
+    from rdkit.Chem import rdDeprotect
+
+    from smartreact.deprotection import N_ACYL_RULES
+
+    def keys(rules):
+        return {(d.deprotection_class, d.abbreviation) for d in rules}
+
+    assert {("amine", "Ac"), ("amine", "Bz")} == N_ACYL_RULES
+    assert not keys(get_deprotections()) & N_ACYL_RULES
+    with_acyl = get_deprotections(include_custom=False, include_n_acyl=True)
+    assert len(with_acyl) == len(rdDeprotect.GetDeprotections()) == 25
+    assert keys(with_acyl) >= N_ACYL_RULES
+    # O-acyl (ester) rules with the same abbreviations are kept
+    assert {("alcohol", "Ac"), ("alcohol", "Bz")} <= keys(get_deprotections())
+
+
+@pytest.mark.parametrize(
+    "amide",
+    [
+        "CCNC(C)=O",  # N-ethylacetamide
+        "CCNC(=O)c1ccccc1",  # N-ethylbenzamide
+        "CC(=O)N1CCNCC1",  # tertiary acetamide
+        "O=C(c1ccccc1)N1CCCC1",  # tertiary benzamide
+    ],
+)
+def test_default_rules_keep_n_acyl_amides(amide):
+    assert canon(deprotect_smiles(amide)) == canon(amide)
+    # still cleaved when explicitly requested
+    assert canon(deprotect_smiles(amide, get_deprotections(include_n_acyl=True))) != canon(amide)
+
+
+def test_boc_removed_next_to_acetamide():
+    """A real protecting group is still removed while the amide is kept."""
+    assert canon(deprotect_smiles("CC(=O)N1CCN(C(=O)OC(C)(C)C)CC1")) == canon("CC(=O)N1CCNCC1")
+
+
+def test_post_enumeration_amide_coupling_keeps_amide():
+    with ReactionEnumerator(reaction_list=["amide_coupling"], n_cores=1) as enumerator:
+        results = enumerator.enumerate_pair("CC(=O)O", "CC(C)(C)OC(=O)N1CCNCC1")
+    products = {p for r in results for p in r.products}
+    assert products
+    assert {canon(deprotect_smiles(p)) for p in products} == {canon("CC(=O)N1CCNCC1")}
 
 
 def test_custom_classes_cover_thiol_acid_amine_alcohol():
