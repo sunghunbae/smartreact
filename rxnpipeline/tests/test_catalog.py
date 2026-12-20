@@ -7,8 +7,9 @@ from collections import Counter, defaultdict
 from importlib.resources import files
 
 import pytest
+from smartreact import ReactionEnumerator
 
-from smartreact import ReactionEnumerator, available_reactions, print_reactions
+from rxnpipeline import available_reactions, print_reactions
 
 
 @pytest.fixture(scope="module")

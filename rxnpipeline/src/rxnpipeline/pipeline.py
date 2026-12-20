@@ -1,3 +1,8 @@
+# Copyright 2026 Sung-Hun Bae
+# SPDX-License-Identifier: Apache-2.0
+#
+# Part of rxnpipeline, an add-on to smartreact (https://github.com/MolecularAI/smartreact).
+# See NOTICE.
 """Fluent, multi-step reaction enumeration on named building-block libraries.
 
 This module provides:
@@ -5,6 +10,10 @@ This module provides:
 * :class:`BBLibrary` -- a read-only ``{canonical_smiles: name}`` mapping of
   building blocks, read from an SDF or SMILES file or wrapped from a dict.
 * :class:`ProductRecord` -- the provenance of one enumerated product.
+* :class:`Reaction` -- a user-defined two-component reaction SMARTS, used in
+  ``reaction_list`` alone or together with bundled reaction names.
+* :func:`find_reactions` -- which reactions turn an example pair of reactants
+  into a given product.
 * :class:`ReactionPipeline` -- a fluent (method-chaining) workflow that runs a
   sequence of reaction, deprotection and filter steps on a library, keeps the
   provenance of every product, and writes the result to CSV, SDF or SMILES
@@ -17,7 +26,7 @@ Example
 -------
 ::
 
-    from smartreact.pipeline import BBLibrary, ReactionPipeline
+    from rxnpipeline import BBLibrary, ReactionPipeline
 
     if __name__ == "__main__":  # required when n_cores > 1 (spawn/forkserver)
         amines = BBLibrary("/data/bb/amines.sdf", name_property="ID").clean("amines")
@@ -36,34 +45,56 @@ Example
         )
         print(len(result), result.history)
 
+Custom reactions
+----------------
+``reaction_list`` holds exactly the reactions a :meth:`ReactionPipeline.react`
+step runs; custom reactions are :class:`Reaction` objects in the same list::
+
+    from rxnpipeline import Reaction
+
+    n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+
+    p.react(halides, reaction_list="amide_coupling")           # one bundled reaction
+    p.react(halides, reaction_list=n_alk)                       # custom only
+    p.react(halides, reaction_list=["snar_amine", n_alk])       # bundled + custom
+    p.react(halides, reaction_list=["all", n_alk])              # all bundled + custom
+    p.react(halides, reaction_list={"n_alkylation": n_alk.smarts})  # dict = custom only
+
 The module does not configure logging; call :func:`logging.basicConfig` in your
-script or notebook to see the progress messages (logger ``smartreact.pipeline``).
+script or notebook to see the progress messages (logger ``rxnpipeline.pipeline``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import itertools
 import logging
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from rdkit import Chem
-from rdkit.Chem import QED, Descriptors, rdMolDescriptors
+from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
+from smartreact import KeyGenerator, ReactionEnumerator, ReactionResult, preprocess_smiles
+from smartreact.cleaning import clean_smiles
+from tqdm.auto import tqdm
 
-from .cleaning import clean_smiles
+from .catalog import available_reactions
+from .custom import CustomReactionEnumerator
 from .deprotection import deprotect_smiles, get_deprotections
-from .enumerator import ReactionEnumerator
-from .keygen import KeyGenerator
-from .preprocessing import preprocess_smiles
 
 __all__ = [
     "CSV_COLUMNS",
     "PROPERTY_COLUMNS",
     "BBLibrary",
     "ProductRecord",
+    "Reaction",
     "ReactionPipeline",
     "compute_properties",
+    "find_reactions",
 ]
 
 logger = logging.getLogger(__name__)
@@ -423,6 +454,203 @@ class BBLibrary(Mapping[str, str]):
         return type(self).from_dict(cleaned)
 
 
+@dataclass(frozen=True)
+class Reaction:
+    """A user-defined two-component reaction for :meth:`ReactionPipeline.react`.
+
+    Pass it in ``reaction_list``, alone or mixed with bundled reaction names::
+
+        n_alk = Reaction("n_alkylation", "[NX3;H1,H2:1].[C:2][Br,Cl,I]>>[N:1][C:2]")
+        pipeline.react(halides, reaction_list=n_alk)                  # custom only
+        pipeline.react(halides, reaction_list=["snar_amine", n_alk])  # bundled + custom
+
+    Parameters
+    ----------
+    name : str
+        Reaction name, used in :attr:`ProductRecord.reaction_name` and in
+        :attr:`ReactionPipeline.history`.  It must not be empty and must not
+        be the name of a bundled reaction (see
+        :func:`~rxnpipeline.available_reactions`).
+    smarts : str
+        Reaction SMARTS with exactly two reactant templates and at least
+        one product template, ``"[A].[B]>>[P]"``.
+
+    Raises
+    ------
+    ValueError
+        If the name is empty or taken by a bundled reaction, or the SMARTS
+        cannot be parsed or does not have two reactants and a product.
+
+    Notes
+    -----
+    Custom reactions bypass the functional-group template index, so they are
+    tried on every pair in both orientations.  On large libraries a
+    custom-only step can be much slower than a bundled reaction.
+    """
+
+    name: str
+    smarts: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Reaction name must be a non-empty string")
+        if self.name in available_reactions():
+            raise ValueError(
+                f"Reaction name {self.name!r} is a bundled reaction; choose another name "
+                f"or pass {self.name!r} as a plain string to use the bundled templates"
+            )
+        try:
+            rxn = AllChem.ReactionFromSmarts(self.smarts)  # type: ignore[attr-defined]
+        except Exception as exc:  # RDKit raises ValueError or RuntimeError
+            raise ValueError(f"Invalid reaction SMARTS for {self.name!r}: {self.smarts!r}") from exc
+        if rxn is None:
+            raise ValueError(f"Invalid reaction SMARTS for {self.name!r}: {self.smarts!r}")
+        n_reactants = rxn.GetNumReactantTemplates()
+        n_products = rxn.GetNumProductTemplates()
+        if n_reactants != 2 or n_products < 1:
+            raise ValueError(
+                f"Reaction {self.name!r} must have 2 reactant templates and at least "
+                f"1 product template, got {n_reactants} and {n_products}: {self.smarts!r}"
+            )
+
+
+def _resolve_reactions(
+    reaction_list: str | Reaction | Iterable[str | Reaction] | Mapping[str, str],
+    custom_reactions: Mapping[str, str] | None,
+) -> tuple[Literal["all"] | tuple[str, ...], dict[str, str]]:
+    """Split *reaction_list* into bundled names (or ``"all"``) and custom reactions.
+
+    Returns ``(bundled, custom)`` where *custom* is ``{name: smarts}``.  Raises
+    ``ValueError`` for unknown bundled names, conflicting custom names, SMARTS
+    passed as a plain string, or an empty selection, and ``TypeError`` for
+    items of the wrong type.
+    """
+    if isinstance(reaction_list, Mapping):
+        items: list[object] = [Reaction(n, s) for n, s in reaction_list.items()]
+    elif isinstance(reaction_list, (str, Reaction)):
+        items = [reaction_list]
+    else:
+        items = list(reaction_list)
+    if custom_reactions:
+        items.extend(Reaction(n, s) for n, s in custom_reactions.items())
+
+    use_all = False
+    names: list[str] = []
+    custom: dict[str, str] = {}
+    for item in items:
+        if isinstance(item, Reaction):
+            if custom.get(item.name, item.smarts) != item.smarts:
+                raise ValueError(f"Two custom reactions are named {item.name!r}")
+            custom[item.name] = item.smarts
+        elif isinstance(item, str):
+            if item == "all":
+                use_all = True
+            elif ">>" in item:
+                raise ValueError(
+                    f"{item!r} looks like reaction SMARTS; wrap it as "
+                    "Reaction(name, smarts) or pass {name: smarts}"
+                )
+            elif item not in names:
+                names.append(item)
+        else:
+            raise TypeError(
+                "reaction_list items must be bundled reaction names (str) or "
+                f"Reaction objects, got {type(item).__name__}"
+            )
+    unknown = sorted(set(names) - set(available_reactions()))
+    if unknown:
+        raise ValueError(
+            f"Unknown reaction name(s): {', '.join(unknown)}.  See "
+            "rxnpipeline.available_reactions(), or use Reaction(name, smarts) "
+            "for a custom reaction"
+        )
+    if not use_all and not names and not custom:
+        raise ValueError("reaction_list selects no reactions")
+    bundled: Literal["all"] | tuple[str, ...] = "all" if use_all else tuple(names)
+    return bundled, custom
+
+
+def _canonical(smiles: str, role: str) -> str:
+    """Canonical isomeric SMILES of *smiles*; ``ValueError`` naming *role* if unparseable."""
+    mol = Chem.MolFromSmiles(smiles) if smiles else None
+    if mol is None:
+        raise ValueError(f"Cannot parse {role} SMILES: {smiles!r}")
+    return Chem.MolToSmiles(mol)
+
+
+def find_reactions(
+    a: str,
+    b: str,
+    product: str,
+    reaction_list: str | Reaction | Iterable[str | Reaction] | Mapping[str, str] = "all",
+) -> list[str]:
+    """Return the reactions that turn reactants *a* and *b* into *product*.
+
+    Every selected reaction is run on the pair, in both reactant orders, and
+    a reaction matches when one of its products is *product* (compared as
+    canonical isomeric SMILES).  Use it to check whether an example reaction
+    is covered by the bundled templates, or whether a custom
+    :class:`Reaction` reproduces it.
+
+    Parameters
+    ----------
+    a, b : str
+        SMILES of the two reactants, in any order.  They are used as given
+        (not cleaned), so pass the neutral parent structures.
+    product : str
+        SMILES of the expected product.
+    reaction_list : str, Reaction, iterable of str/Reaction, or Mapping
+        Reactions to test, as in :meth:`ReactionPipeline.react`.  Default:
+        all bundled reactions.
+
+    Returns
+    -------
+    list[str]
+        Names of the matching reactions, bundled ones first, each sorted
+        alphabetically.  An empty list means no selected reaction gives
+        *product* from this pair.
+
+    Raises
+    ------
+    ValueError
+        If a SMILES cannot be parsed or *reaction_list* is invalid.
+
+    Examples
+    --------
+    >>> find_reactions("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1")  # doctest: +SKIP
+    ['amide_coupling']
+    >>> find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1")  # doctest: +SKIP
+    []
+    >>> n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+    >>> find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", ["all", n_alk])  # doctest: +SKIP
+    ['n_alkylation']
+
+    Notes
+    -----
+    Bundled templates are only tried when the functional-group keys of the
+    reactants fit them, exactly as in enumeration, so a match here means the
+    pipeline will make the product.  Stereochemistry must agree: a product
+    written with stereocentres does not match an unspecified one.
+    """
+    a_c = _canonical(a, "reactant a")
+    b_c = _canonical(b, "reactant b")
+    target = _canonical(product, "product")
+    bundled, custom = _resolve_reactions(reaction_list, None)
+    found: set[str] = set()
+    if bundled:
+        with ReactionEnumerator(reaction_list=bundled) as enumerator:
+            # enumerate_pair already tries each template in both reactant orders
+            for result in enumerator.enumerate_pair(a_c, b_c):
+                if target in result.products:
+                    found.add(result.reaction_name)
+    if custom:
+        with CustomReactionEnumerator(custom) as custom_enumerator:
+            for result in custom_enumerator.enumerate_pair(a_c, b_c):
+                if target in result.products:
+                    found.add(result.reaction_name)
+    return sorted(found - set(custom)) + sorted(found & set(custom))
+
+
 class ReactionPipeline:
     """Fluent workflow for a sequence of reactions on a named library.
 
@@ -450,6 +678,17 @@ class ReactionPipeline:
     ... )  # doctest: +SKIP
     >>> p.to_dict()  # doctest: +SKIP
     {'CCNC(=O)c1ccccc1': 'BzOH_EtNH2'}
+
+    A custom reaction, alone or mixed with bundled ones:
+
+    >>> n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+    >>> q = ReactionPipeline({"NCC": "EtNH2"}).react(
+    ...     {"BrCc1ccccc1": "BnBr"}, reaction_list=["snar_amine", n_alk]
+    ... )  # doctest: +SKIP
+    >>> q.history  # doctest: +SKIP
+    ['react(snar_amine; custom: n_alkylation)']
+    >>> q.to_dict()  # doctest: +SKIP
+    {'CCNCc1ccccc1': 'EtNH2_BnBr'}
 
     Notes
     -----
@@ -568,11 +807,13 @@ class ReactionPipeline:
         ----------
         deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
             Rules to apply.  None (default) uses
-            :func:`~smartreact.get_deprotections`: 23 of the 25 RDKit
-            built-ins plus smartreact's 13 custom rules.  The N-acetyl and
-            N-benzoyl amine rules are left out because they would also
-            cleave amides formed by :meth:`react`; pass
-            ``get_deprotections(include_n_acyl=True)`` to apply them.
+            :func:`~rxnpipeline.get_deprotections`: 22 of the 25 RDKit
+            built-ins plus rxnpipeline's 13 custom rules.  The N-acetyl,
+            N-benzoyl and N-para-methoxyphenyl (PMP) amine rules are left
+            out because they would also undo bonds formed by :meth:`react`
+            (amides of acetic/benzoic acid, products of p-anisidine); pass
+            ``get_deprotections(include_n_acyl=True, include_pmp=True)`` to
+            apply them.
 
         Notes
         -----
@@ -623,14 +864,15 @@ class ReactionPipeline:
     def react(
         self,
         partner: Mapping[str, str],
-        reaction_list: str | Iterable[str] = "all",
+        reaction_list: str | Reaction | Iterable[str | Reaction] | Mapping[str, str] = "all",
         *,
-        custom_reactions: Mapping[str, str] | None = None,
         n_cores: int = 1,
         parallel: bool | None = None,
         chunk_size: int = 1000,
         name_sep: str = "_",
         unique: bool = True,
+        progress: bool = True,
+        custom_reactions: Mapping[str, str] | None = None,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
 
@@ -652,10 +894,18 @@ class ReactionPipeline:
             ``{smiles: name}`` of the second reactant (e.g. a cleaned
             :class:`BBLibrary`).  SMILES are used as given, so they should
             be canonical.
-        reaction_list : "all" or iterable of str
-            Reaction names passed to :class:`~smartreact.ReactionEnumerator`.
-        custom_reactions : Mapping[str, str], optional
-            Extra ``{name: reaction_smarts}`` templates.
+        reaction_list : str, Reaction, iterable of str/Reaction, or Mapping
+            Exactly the reactions to run:
+
+            * a bundled reaction name (``"amide_coupling"``), or ``"all"``
+              (default) for every bundled reaction;
+            * a :class:`Reaction` for a custom reaction only;
+            * a list mixing bundled names, ``"all"`` and :class:`Reaction`
+              objects, e.g. ``["snar_amine", Reaction(...)]``;
+            * a ``{name: smarts}`` dict, shorthand for custom reactions only.
+
+            Unknown names raise ``ValueError`` (see
+            :func:`~rxnpipeline.available_reactions`).
         n_cores : int
             Worker processes for key generation and enumeration; ``-1`` uses
             all CPUs.  Default 1 (no process pool).
@@ -670,23 +920,43 @@ class ReactionPipeline:
             enumerated.  False keeps one record per route, so
             :meth:`write_csv` writes every reaction and pair that gives the
             product.
+        progress : bool, default True
+            Show a progress bar (``tqdm``; a widget in notebooks, text on
+            stderr elsewhere) with the pairs done, the rate, the time left
+            and the number of products so far.  It advances once per
+            finished chunk of *chunk_size* pairs.  False shows nothing.
+        custom_reactions : Mapping[str, str], optional
+            Deprecated: pass :class:`Reaction` objects or a ``{name: smarts}``
+            dict in *reaction_list* instead.  Still added to *reaction_list*.
 
         Notes
         -----
         Products are compared by the SMILES the enumerator returns, which
-        are canonical.        Functional-group keys are computed once per unique SMILES and
-        cached on the pipeline, so a partner library reused in later steps is not
-        classified again.  Pairs are generated lazily.
+        are canonical.  Functional-group keys are computed once per unique
+        SMILES and cached on the pipeline, so a partner library reused in
+        later steps is not classified again.  Pairs are generated lazily.
+        Custom reactions bypass the template index and are tried on every
+        pair (see :class:`Reaction`).
         """
+        if custom_reactions is not None:
+            warnings.warn(
+                "react(custom_reactions=...) is deprecated; pass Reaction(name, smarts) "
+                "objects or a {name: smarts} dict in reaction_list instead"
+                + (
+                    " (with the default reaction_list='all', every bundled reaction runs as well)"
+                    if isinstance(reaction_list, str) and reaction_list == "all"
+                    else ""
+                ),
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        bundled, custom = _resolve_reactions(reaction_list, custom_reactions)
+        parts = [bundled if bundled == "all" else ", ".join(bundled)]
+        if custom:
+            parts.append(f"custom: {', '.join(custom)}")
+        label = f"react({'; '.join(p for p in parts if p)})"
         library_a = self._library
         library_b = dict(partner)
-        if isinstance(reaction_list, str):
-            label = f"react({reaction_list})"
-        else:
-            reaction_list = list(reaction_list)
-            label = f"react({', '.join(reaction_list)})"
-        if custom_reactions:
-            label = label[:-1] + f"; custom: {', '.join(custom_reactions)})"
         if parallel is None:
             parallel = n_cores != 1
         if not library_a or not library_b:
@@ -715,46 +985,82 @@ class ReactionPipeline:
             chunk_size,
             parallel,
         )
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
         pairs = ((a, b) for a in library_a for b in library_b)
 
         records: list[ProductRecord] = []
         products: dict[str, str] = {}
         n_hits = n_dup = 0
-        with ReactionEnumerator(
-            reaction_list=reaction_list,
-            n_cores=n_cores,
-            custom_reactions=dict(custom_reactions) if custom_reactions else None,
-        ) as enumerator:
-            for result in enumerator.enumerate_pairs_lazy(
-                pairs=pairs,
-                parallel=parallel,
-                clean_smiles=False,
-                precomputed_keys=keys,
-                chunk_size=chunk_size,
-                sort_reactants=False,
-            ):
-                n_hits += 1
-                a_name = library_a[result.reactant_a]
-                b_name = library_b[result.reactant_b]
-                name = f"{a_name}{name_sep}{b_name}"
-                for product in result.products:
-                    if product in products:
-                        n_dup += 1
-                        if unique:
-                            continue
-                    else:
-                        products[product] = name
-                    records.append(
-                        ProductRecord(
-                            name=name,
-                            reactant_a=result.reactant_a,
-                            reactant_a_name=a_name,
-                            reactant_b=result.reactant_b,
-                            reactant_b_name=b_name,
-                            reaction_name=result.reaction_name,
-                            product=product,
+        # Bundled reactions run in smartreact's ReactionEnumerator, custom ones
+        # in CustomReactionEnumerator; the results of each chunk are merged in
+        # pair order, bundled before custom within a pair.
+        with (
+            contextlib.ExitStack() as stack,
+            tqdm(
+                total=total,
+                desc=label,
+                unit="pair",
+                unit_scale=total >= 10_000,  # 1.2M/5.0M for big runs, 15/15 for small
+                disable=not progress,
+            ) as bar,
+        ):
+            enumerator = (
+                stack.enter_context(ReactionEnumerator(reaction_list=bundled, n_cores=n_cores))
+                if bundled
+                else None
+            )
+            custom_enumerator = (
+                stack.enter_context(CustomReactionEnumerator(custom, n_cores=n_cores))
+                if custom
+                else None
+            )
+            # Chunks are cut here rather than inside the enumerator so the bar
+            # advances only after a chunk's pairs are actually processed.
+            while chunk := list(itertools.islice(pairs, chunk_size)):
+                results: list[ReactionResult] = []
+                if enumerator is not None:
+                    results.extend(
+                        enumerator.enumerate_pairs_lazy(
+                            pairs=chunk,
+                            parallel=parallel,
+                            clean_smiles=False,
+                            precomputed_keys=keys,
+                            chunk_size=len(chunk),
+                            sort_reactants=False,
                         )
                     )
+                if custom_enumerator is not None:
+                    results.extend(custom_enumerator.enumerate_pairs(chunk, parallel=parallel))
+                    if enumerator is not None:
+                        order = {pair: i for i, pair in enumerate(chunk)}
+                        # stable sort: bundled results stay ahead of custom ones
+                        results.sort(key=lambda r: order[(r.reactant_a, r.reactant_b)])
+                for result in results:
+                    n_hits += 1
+                    a_name = library_a[result.reactant_a]
+                    b_name = library_b[result.reactant_b]
+                    name = f"{a_name}{name_sep}{b_name}"
+                    for product in result.products:
+                        if product in products:
+                            n_dup += 1
+                            if unique:
+                                continue
+                        else:
+                            products[product] = name
+                        records.append(
+                            ProductRecord(
+                                name=name,
+                                reactant_a=result.reactant_a,
+                                reactant_a_name=a_name,
+                                reactant_b=result.reactant_b,
+                                reactant_b_name=b_name,
+                                reaction_name=result.reaction_name,
+                                product=product,
+                            )
+                        )
+                bar.set_postfix(products=len(products), refresh=False)
+                bar.update(len(chunk))
 
         logger.info(
             "%s: %d hits -> %d unique products, %d duplicate routes %s, %d records",

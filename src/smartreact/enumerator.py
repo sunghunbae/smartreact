@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import multiprocessing
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
@@ -13,7 +12,7 @@ from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 
 from .cleaning import clean_smiles as _clean_smiles
-from .keygen import KeyGenerator, _new_process_pool
+from .keygen import KeyGenerator
 from .keys import build_template_index, candidate_templates, extract_key_strings
 from .templates import load_templates
 from .types import ReactionResult, ReactionTemplate
@@ -25,7 +24,6 @@ logger = logging.getLogger(__name__)
 _RXN_CACHE: dict[str, AllChem.ChemicalReaction] = {}
 _WORKER_TEMPLATES: list[ReactionTemplate] | None = None
 _WORKER_TEMPLATE_INDEX: dict[tuple[str, str], list[int]] | None = None
-_WORKER_CUSTOM_TEMPLATES: list[ReactionTemplate] | None = None
 
 
 def _get_rxn(smarts: str) -> AllChem.ChemicalReaction | None:
@@ -80,29 +78,13 @@ def _worker_init(
     templates: list[ReactionTemplate] | None = None,
     template_index: dict[tuple[str, str], list[int]] | None = None,
     log_file: str | None = None,
-    reaction_list: Literal["all"] | tuple[str, ...] | None = None,
-    custom_templates: list[ReactionTemplate] | None = None,
 ) -> None:
-    """Configure templates, the key-pair template index, and logging in worker processes.
-
-    Pass either ``templates`` (shipped to the worker as-is) or ``reaction_list``,
-    in which case the worker loads the bundled templates and builds the index
-    itself.  Rebuilding takes ~0.1 s, whereas the full template set pickles to
-    several MB per worker under ``spawn``/``forkserver``.  A payload that large
-    also makes CPython block the parent forever if a worker dies during startup
-    (e.g. a script without an ``if __name__ == "__main__":`` guard).
-    """
-    global _WORKER_TEMPLATES, _WORKER_TEMPLATE_INDEX, _WORKER_CUSTOM_TEMPLATES
-    if templates is None and reaction_list is not None:
-        templates = load_templates(reaction_list=reaction_list)
-        if template_index is None:
-            template_index = build_template_index(templates)
+    """Configure templates, the key-pair template index, and logging in worker processes."""
+    global _WORKER_TEMPLATES, _WORKER_TEMPLATE_INDEX
     if templates is not None:
         _WORKER_TEMPLATES = templates
     if template_index is not None:
         _WORKER_TEMPLATE_INDEX = template_index
-    if custom_templates is not None:
-        _WORKER_CUSTOM_TEMPLATES = custom_templates
     if not log_file:
         return
     try:
@@ -171,22 +153,6 @@ def _worker_run_pair(
                 reactant_a=ra, reactant_b=rb, reaction_name=templ.name, products=sorted(products)
             )
         )
-    # Custom templates: try both orientations unconditionally (no key filtering).
-    if _WORKER_CUSTOM_TEMPLATES:
-        for templ in _WORKER_CUSTOM_TEMPLATES:
-            rxn = _get_rxn(templ.smarts)
-            if rxn is None:
-                continue
-            products = _collect_products(rxn, m1, m2, (0, 1))
-            if products:
-                results.append(
-                    ReactionResult(
-                        reactant_a=ra,
-                        reactant_b=rb,
-                        reaction_name=templ.name,
-                        products=sorted(products),
-                    )
-                )
     return results
 
 
@@ -241,12 +207,6 @@ class ReactionEnumerator:
         ``-1`` or ``0`` means "all available cores".
     log_file:
         Optional path to log file for worker processes (append mode).
-    custom_reactions:
-        Optional mapping of ``{name: smarts}`` for user-defined reaction
-        SMARTS.  Custom reactions bypass the Key-based template index and
-        are tried against every reactant pair in both orientations.  They
-        supplement the bundled templates.  Pass ``reaction_list=[]`` with
-        ``custom_reactions`` to use only custom reactions (no bundled templates).
     """
 
     def __init__(
@@ -254,7 +214,6 @@ class ReactionEnumerator:
         reaction_list: Literal["all"] | Iterable[str] = "all",
         n_cores: int = 1,
         log_file: str | None = None,
-        custom_reactions: dict[str, str] | None = None,
     ) -> None:
         if n_cores in (-1, 0):
             self.n_cores = os.cpu_count() or 1
@@ -262,66 +221,19 @@ class ReactionEnumerator:
             self.n_cores = max(1, int(n_cores))
 
         self.keygen = KeyGenerator(n_cores=self.n_cores)
-        self._reaction_list: Literal["all"] | tuple[str, ...]
-        if isinstance(reaction_list, str):
-            # Raises ValueError unless reaction_list == "all".
-            self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
-            self._reaction_list = "all"
-        else:
-            # Materialise once: it is consumed here and replayed in each worker.
-            self._reaction_list = tuple(reaction_list)
-            if self._reaction_list:
-                self.templates = load_templates(reaction_list=self._reaction_list)
-            else:
-                # Empty list: no bundled templates (custom-only mode).
-                self.templates = []
-        self._bundled_templates = self.templates
+        self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
         self.template_index = build_template_index(self.templates)
         self.log_file = log_file
-        self._custom_templates: list[ReactionTemplate] = []
-        if custom_reactions:
-            for name, smarts in custom_reactions.items():
-                try:
-                    rxn = AllChem.ReactionFromSmarts(smarts)  # type: ignore[attr-defined]
-                except Exception as exc:
-                    raise ValueError(
-                        f"Invalid reaction SMARTS for custom reaction {name!r}: {smarts}"
-                    ) from exc
-                if rxn is None:
-                    raise ValueError(
-                        f"Invalid reaction SMARTS for custom reaction {name!r}: {smarts}"
-                    )
-                self._custom_templates.append(
-                    ReactionTemplate(
-                        smarts=smarts,
-                        reactant_categories=("custom", "custom"),
-                        name=name,
-                    )
-                )
-        if not self.templates and not self._custom_templates:
-            raise ValueError(
-                "No reaction templates: reaction_list is empty and no "
-                "custom_reactions were provided."
-            )
         self._pool: ProcessPoolExecutor | None = None
 
     def _get_pool(self) -> ProcessPoolExecutor:
         if self._pool is None:
-            forking = multiprocessing.get_start_method() == "fork"
-            custom = self._custom_templates or None
-            if self.templates is self._bundled_templates and not forking:
-                # spawn/forkserver pickle the initializer for every worker: send
-                # the (tiny) reaction list and let workers rebuild the templates.
-                initializer = partial(
-                    _worker_init, None, None, self.log_file, self._reaction_list, custom
-                )
-            else:
-                # fork inherits the parent's memory, so nothing is pickled; also
-                # used when ``self.templates`` was replaced after construction.
-                initializer = partial(
-                    _worker_init, self.templates, self.template_index, self.log_file, None, custom
-                )
-            self._pool = _new_process_pool(self.n_cores, initializer=initializer)
+            self._pool = ProcessPoolExecutor(
+                max_workers=self.n_cores,
+                initializer=partial(
+                    _worker_init, self.templates, self.template_index, self.log_file
+                ),
+            )
         return self._pool
 
     def close(self) -> None:
@@ -414,23 +326,6 @@ class ReactionEnumerator:
                     products=sorted(products),
                 )
             )
-        # Custom templates: try both orientations unconditionally (no key filtering).
-        if self._custom_templates:
-            ra, rb = tuple(sorted([s1, s2])) if sort_reactants else (s1, s2)
-            for templ in self._custom_templates:
-                rxn = _get_rxn(templ.smarts)
-                if rxn is None:
-                    continue
-                products = _collect_products(rxn, m1, m2, (0, 1))
-                if products:
-                    results.append(
-                        ReactionResult(
-                            reactant_a=ra,
-                            reactant_b=rb,
-                            reaction_name=templ.name,
-                            products=sorted(products),
-                        )
-                    )
         return results
 
     def _enumerate_pair_from_keys(
@@ -515,7 +410,7 @@ class ReactionEnumerator:
         if clean_smiles:
             unique_dirty = list({s for pair in pair_list for s in pair})
             if parallel and self.n_cores > 1:
-                with _new_process_pool(self.n_cores) as ex:
+                with ProcessPoolExecutor(max_workers=self.n_cores) as ex:
                     clean_results: dict[str, str | None] = dict(
                         zip(unique_dirty, ex.map(_clean_smiles, unique_dirty), strict=True)
                     )
@@ -593,9 +488,7 @@ class ReactionEnumerator:
         except BrokenExecutor:
             # A worker crashed (e.g. OOM inside RDKit). Clear the broken pool so
             # the next call automatically spawns a fresh one, then re-raise.
-            pool, self._pool = self._pool, None
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
             raise
         finally:
             # Cancel any futures not yet consumed (e.g. generator abandoned early).

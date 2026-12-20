@@ -1,25 +1,36 @@
+# Copyright 2026 Sung-Hun Bae
+# SPDX-License-Identifier: Apache-2.0
+#
+# Part of rxnpipeline, an add-on to smartreact (https://github.com/MolecularAI/smartreact).
+# See NOTICE.
 """In-silico removal of common protecting groups from SMILES.
 
 Use :func:`deprotect_smiles` as a **post-enumeration** step: enumerate
 reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
-The default rule set combines 23 of the 25 built-in RDKit ``rdDeprotect``
+The default rule set combines 22 of the 25 built-in RDKit ``rdDeprotect``
 rules with 13 custom rules for thiol, carboxylic-acid ester, additional amine
 and additional alcohol protecting groups that are common in vendor catalogues.
 
-The two built-in N-acyl rules, N-acetyl (``Ac``) and N-benzoyl (``Bz``), are
-left out by default.  After enumeration they cannot tell a protecting group
-from an amide that the reaction has just formed, so they would undo
-``amide_coupling`` products made from acetic or benzoic acids (for example
-``CCNC(C)=O`` would become ``CCN``).  N-acetyl and N-benzoyl groups in
-building blocks are also usually permanent substituents rather than
-protecting groups.  Use ``get_deprotections(include_n_acyl=True)`` to get them
-back.
+Three built-in amine rules are left out by default because, after
+enumeration, they cannot tell a protecting group from a bond that the
+reaction has just formed:
+
+* N-acetyl (``Ac``) and N-benzoyl (``Bz``) would undo ``amide_coupling``
+  products made from acetic or benzoic acids (``CCNC(C)=O`` would become
+  ``CCN``).  Use ``get_deprotections(include_n_acyl=True)`` to get them back.
+* N-para-methoxyphenyl (``PMP``) would strip the aryl group from products of
+  p-anisidine and other N-(4-methoxyphenyl) amines, e.g. after ``snar_amine``
+  or Buchwald-Hartwig amination (``COc1ccc(Nc2ccccn2)cc1`` would become
+  ``Nc1ccccn1``).  Use ``get_deprotections(include_pmp=True)`` to get it back.
+
+In building blocks these groups are also usually permanent substituents
+rather than protecting groups.
 
 Example::
 
-    from smartreact import deprotect_smiles
+    from rxnpipeline import deprotect_smiles
 
     # Post-enumeration: deprotect the product SMILES
     deprotect_smiles("O=C(OC(C)(C)C)Nc1ccc(-c2ccccc2)nc1")  # Boc → free amine
@@ -133,14 +144,20 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
 # would cleave amide bonds that the reaction has just formed.
 N_ACYL_RULES: frozenset[tuple[str, str]] = frozenset({("amine", "Ac"), ("amine", "Bz")})
 
+# Built-in N-para-methoxyphenyl (PMP) amine rule.  Applied after enumeration it
+# would remove the 4-methoxyphenyl group of p-anisidine products (C-N bonds
+# formed by SNAr, Buchwald-Hartwig, reductive amination, ...).
+PMP_RULES: frozenset[tuple[str, str]] = frozenset({("amine", "PMP")})
+
 
 def get_deprotections(
     include_custom: bool = True,
     include_n_acyl: bool = False,
+    include_pmp: bool = False,
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
-    The list starts with the 13 smartreact custom rules (when
+    The list starts with the 13 rxnpipeline custom rules (when
     *include_custom* is True), followed by the RDKit built-in rules.
     Custom rules run first so that multi-step protecting groups (e.g. Acm)
     are removed before a built-in rule can partially match them.
@@ -148,24 +165,36 @@ def get_deprotections(
     Parameters
     ----------
     include_custom : bool, default True
-        Prepend the smartreact custom rules.
+        Prepend the rxnpipeline custom rules.
     include_n_acyl : bool, default False
         Keep RDKit's N-acetyl and N-benzoyl amine rules (:data:`N_ACYL_RULES`).
         They are off by default because they also remove amides formed by
         the enumerated reaction, e.g. ``amide_coupling`` with acetic or
         benzoic acids.  Turn them on only when such groups really are
         protecting groups to remove.
+    include_pmp : bool, default False
+        Keep RDKit's N-para-methoxyphenyl amine rule (:data:`PMP_RULES`).
+        It is off by default because it also removes the 4-methoxyphenyl
+        group of products made from p-anisidine and other
+        N-(4-methoxyphenyl) amines.  Turn it on only when PMP really is a
+        protecting group to remove.
 
     Returns
     -------
     list[rdDeprotect.DeprotectData]
-        25 built-in rules with ``include_n_acyl=True``, otherwise 23; plus
-        13 custom rules when *include_custom* is True.
+        22 built-in rules by default, plus 2 with ``include_n_acyl=True``
+        and 1 with ``include_pmp=True`` (25 with both); plus 13 custom rules
+        when *include_custom* is True.
     """
+    excluded: set[tuple[str, str]] = set()
+    if not include_n_acyl:
+        excluded |= N_ACYL_RULES
+    if not include_pmp:
+        excluded |= PMP_RULES
     builtin = [
         d
         for d in rdDeprotect.GetDeprotections()
-        if include_n_acyl or (d.deprotection_class, d.abbreviation) not in N_ACYL_RULES
+        if (d.deprotection_class, d.abbreviation) not in excluded
     ]
     if not include_custom:
         return builtin
@@ -187,10 +216,10 @@ def deprotect_smiles(
     functional groups.
 
     Uses the RDKit ``rdDeprotect`` module with the built-in rules plus
-    smartreact's custom rules for thiol, carboxylic-acid ester, additional
-    amine and additional alcohol protecting groups.  By default, amides
-    such as N-acetyl and N-benzoyl are not cleaved (see
-    :func:`get_deprotections`).
+    rxnpipeline's custom rules for thiol, carboxylic-acid ester, additional
+    amine and additional alcohol protecting groups.  By default, N-acetyl
+    and N-benzoyl amides and N-para-methoxyphenyl (PMP) amines are not
+    cleaved (see :func:`get_deprotections`).
 
     Parameters
     ----------
@@ -218,4 +247,4 @@ def deprotect_smiles(
     return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
 
 
-__all__ = ["N_ACYL_RULES", "deprotect_smiles", "get_deprotections"]
+__all__ = ["N_ACYL_RULES", "PMP_RULES", "deprotect_smiles", "get_deprotections"]

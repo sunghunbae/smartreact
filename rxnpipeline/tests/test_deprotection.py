@@ -1,9 +1,10 @@
-"""Tests for smartreact.deprotection (post-enumeration protecting-group removal)."""
+"""Tests for rxnpipeline.deprotection (post-enumeration protecting-group removal)."""
 
 import pytest
 from rdkit import Chem
+from smartreact import ReactionEnumerator
 
-from smartreact import ReactionEnumerator, deprotect_smiles, get_deprotections
+from rxnpipeline import deprotect_smiles, get_deprotections
 
 
 def canon(smi: str) -> str:
@@ -16,8 +17,8 @@ def canon(smi: str) -> str:
 def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
-    assert len(builtin_only) == 23  # 25 built-in minus N-Ac and N-Bz
-    assert len(full) == 13 + 23
+    assert len(builtin_only) == 22  # 25 built-in minus N-Ac, N-Bz and N-PMP
+    assert len(full) == 13 + 22
     # Custom rules first (for ordering), built-in after.
     for a, b in zip(full[13:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
@@ -26,7 +27,7 @@ def test_get_deprotections_includes_builtin_and_custom():
 def test_n_acyl_rules_excluded_by_default_and_opt_in():
     from rdkit.Chem import rdDeprotect
 
-    from smartreact.deprotection import N_ACYL_RULES
+    from rxnpipeline.deprotection import N_ACYL_RULES
 
     def keys(rules):
         return {(d.deprotection_class, d.abbreviation) for d in rules}
@@ -34,8 +35,10 @@ def test_n_acyl_rules_excluded_by_default_and_opt_in():
     assert {("amine", "Ac"), ("amine", "Bz")} == N_ACYL_RULES
     assert not keys(get_deprotections()) & N_ACYL_RULES
     with_acyl = get_deprotections(include_custom=False, include_n_acyl=True)
-    assert len(with_acyl) == len(rdDeprotect.GetDeprotections()) == 25
+    assert len(with_acyl) == 24
     assert keys(with_acyl) >= N_ACYL_RULES
+    everything = get_deprotections(include_custom=False, include_n_acyl=True, include_pmp=True)
+    assert len(everything) == len(rdDeprotect.GetDeprotections()) == 25
     # O-acyl (ester) rules with the same abbreviations are kept
     assert {("alcohol", "Ac"), ("alcohol", "Bz")} <= keys(get_deprotections())
 
@@ -53,6 +56,43 @@ def test_default_rules_keep_n_acyl_amides(amide):
     assert canon(deprotect_smiles(amide)) == canon(amide)
     # still cleaved when explicitly requested
     assert canon(deprotect_smiles(amide, get_deprotections(include_n_acyl=True))) != canon(amide)
+
+
+def test_pmp_rule_excluded_by_default_and_opt_in():
+    from rxnpipeline.deprotection import N_ACYL_RULES, PMP_RULES
+
+    def keys(rules):
+        return {(d.deprotection_class, d.abbreviation) for d in rules}
+
+    assert {("amine", "PMP")} == PMP_RULES
+    assert not keys(get_deprotections()) & PMP_RULES
+    with_pmp = get_deprotections(include_custom=False, include_pmp=True)
+    assert len(with_pmp) == 23
+    assert keys(with_pmp) >= PMP_RULES
+    assert not keys(with_pmp) & N_ACYL_RULES  # the two flags are independent
+    # PMB (4-methoxybenzyl) rules are not affected
+    assert {("thiol", "PMB"), ("alcohol", "PMB")} <= keys(get_deprotections())
+
+
+@pytest.mark.parametrize(
+    ("smiles", "cleaved"),
+    [
+        ("COc1ccc(Nc2ccccn2)cc1", "Nc1ccccn1"),  # SNAr / Buchwald product of p-anisidine
+        ("COc1ccc(NCC2CCCCC2)cc1", "NCC1CCCCC1"),  # reductive amination product
+        ("COc1ccc(N2CCCC2)cc1", "C1CCNC1"),  # tertiary N-aryl amine
+    ],
+)
+def test_default_rules_keep_n_pmp_amines(smiles, cleaved):
+    assert canon(deprotect_smiles(smiles)) == canon(smiles)
+    # still cleaved when explicitly requested
+    assert canon(deprotect_smiles(smiles, get_deprotections(include_pmp=True))) == canon(cleaved)
+
+
+def test_boc_removed_next_to_pmp_amine():
+    """A real protecting group is still removed while the PMP amine is kept."""
+    assert canon(deprotect_smiles("COc1ccc(N2CCN(C(=O)OC(C)(C)C)CC2)cc1")) == canon(
+        "COc1ccc(N2CCNCC2)cc1"
+    )
 
 
 def test_boc_removed_next_to_acetamide():
@@ -185,6 +225,6 @@ def test_post_enumeration_deprotect():
 
 def test_module_import_standalone():
     """deprotection module can be imported independently."""
-    from smartreact.deprotection import deprotect_smiles as dp
+    from rxnpipeline.deprotection import deprotect_smiles as dp
 
     assert dp("c1ccccc1") is not None

@@ -6,30 +6,7 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 
 ### Added
 
-- `smartreact.pipeline` module for chained, multi-step enumeration on named building-block libraries (import from `smartreact.pipeline`):
-  - `BBLibrary`: a read-only `{canonical_smiles: name}` mapping read from an SDF file (names from any SDF property, generated names when missing). `BBLibrary.from_smiles()` reads a `.smi` file (whitespace or custom delimiter, column choice, optional header, `#` comments). `from_dict()` wraps an existing mapping. `clean()` returns a new cleaned library
-  - `ReactionPipeline`: an immutable pipeline. Each step returns a new pipeline: `react()`, `deprotect()`, `unique()`, `filter()` and `pipe()`. `react()` caches functional-group keys across steps, supports `n_cores`, and keeps one record per unique product by default (`unique=False` keeps every route, e.g. both pair orientations or several reactions). `unique()` keeps one record per final structure, e.g. after `deprotect()` merges products. `write_csv()` writes provenance plus MW, heavy atoms, rotatable bonds, TPSA and QED computed on the final structures. `write_sdf()` writes the same records as an SDF file: the final structures (2D), titled by compound name, with every CSV column as an SD property. `write_smi()` writes `SMILES name` lines. `to_dict()`, `records` and `history` give the current library, the product records and the step labels
-  - `ProductRecord` dataclass and `compute_properties()`
-- `examples/reaction_pipeline.ipynb` notebook demonstrating `BBLibrary` and `ReactionPipeline`, and a README section on multi-step pipelines
-- `include_n_acyl` argument on `get_deprotections()` and the `N_ACYL_RULES` constant
 - `sort_reactants` argument (default `True`) on `ReactionEnumerator.enumerate_pair`, `products_for_pair`, `enumerate_pairs` and `enumerate_pairs_lazy`. With `sort_reactants=False`, `reactant_a` and `reactant_b` of each result keep the order of the input pair, so a caller can supply reactants in a deterministic order. The default behaviour is unchanged.
-- CI test matrix running the test suite with pip on Python 3.10, 3.11, 3.12, 3.13 and 3.14. Python 3.14 is the first release whose Linux default start method is `forkserver`
-- `available_reactions()` returns the sorted names of the 37 bundled reactions, ready to use as `reaction_list`. `print_reactions()` prints each name with its number of templates and the SMARTS-RX families accepted for each reactant. `print_reactions(detailed=True)` also lists the exact Level 3 categories
-- `smartreact.deprotection` module: `deprotect_smiles()` removes common protecting groups from SMILES using the built-in RDKit `rdDeprotect` rules (23 of 25 by default, see Changed) plus 13 custom rules for thiol (Trt, Acm, StBu, PMB), carboxylic-acid ester (tBu, Me, Et, Bn — skip carbamates), amine (Alloc, Ns, Troc) and alcohol (TBDPS, Allyl) groups. Importable as `from smartreact import deprotect_smiles` or `from smartreact.deprotection import deprotect_smiles`. Designed as a **post-enumeration** step: enumerate reactions with the protected building blocks, then deprotect the products. `get_deprotections()` returns the full rule set
-- `custom_reactions` parameter on `ReactionEnumerator`: a `{name: smarts}` dict of user-defined reaction SMARTS. Custom reactions bypass the Key-based template index and are tried against every pair in both orientations, supplementing (not replacing) bundled templates. Invalid SMARTS raise `ValueError` at construction. README includes 8 starter recipes (N-/S-alkylation, epoxide aminolysis, carbamate formation, thiol Michael, Wittig, Knoevenagel, acyl chloride ester)
-- Full reaction table with reactant categories added to the README
-- `examples/preprocessing_pipeline.ipynb` notebook: full pipeline walkthrough (clean → classify → enumerate → deprotect products → custom SMARTS)
-
-### Changed
-
-- `get_deprotections()` and `deprotect_smiles()` no longer apply RDKit's N-acetyl and N-benzoyl amine rules by default. After enumeration those rules cannot tell a protecting group from an amide that the reaction has just formed, so they reverted `amide_coupling` products of acetic or benzoic acids (`CCNC(C)=O` became `CCN`). The default rule set is now 23 built-in plus 13 custom rules. Use `get_deprotections(include_n_acyl=True)` for the previous behaviour
-
-### Fixed
-
-- Parallel enumeration (`parallel=True`) under the `spawn` and `forkserver` start methods, the default on macOS, Windows and Python 3.14+ on Linux. A script without an `if __name__ == "__main__":` guard used to hang forever (`spawn`) or die with a bare `BrokenPipeError` (`forkserver`). It now fails fast with a `RuntimeError` that names the missing guard
-- Worker pools are now created with only the reaction list. Each worker rebuilds the templates and key-pair index itself (about 0.1 s) instead of receiving about 4.9 MB of pickled templates. That payload was also why the parent blocked forever under `spawn` when a worker died during startup. With `fork`, or when `ReactionEnumerator.templates` is replaced after construction, the templates are still passed directly
-- A worker pool that breaks (`BrokenExecutor`) is now shut down before it is discarded, so its processes and semaphores are no longer leaked
-- The README batch and streaming examples now use an `if __name__ == "__main__":` guard and a `with ReactionEnumerator(...)` block, and the README explains when the guard is needed
 
 ## [2.0.1] 2026-09-23
 

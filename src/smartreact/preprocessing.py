@@ -33,6 +33,7 @@ def preprocess_smiles(
     clean_smiles : bool, optional
         If True, standardize each SMILES before classification (default False).
         SMILES that fail parsing during cleaning are skipped with a warning.
+
     Returns
     -------
     dict[str, set[str]]
