@@ -3,11 +3,12 @@
 This module provides:
 
 * :class:`BBLibrary` -- a read-only ``{canonical_smiles: name}`` mapping of
-  building blocks, usually read from an SDF file.
+  building blocks, read from an SDF or SMILES file or wrapped from a dict.
 * :class:`ProductRecord` -- the provenance of one enumerated product.
 * :class:`ReactionPipeline` -- a fluent (method-chaining) workflow that runs a
   sequence of reaction, deprotection and filter steps on a library, keeps the
-  provenance of every product, and writes the result to CSV or SMILES files.
+  provenance of every product, and writes the result to CSV, SDF or SMILES
+  files.
 
 Every pipeline step returns a **new** :class:`ReactionPipeline`; the receiver
 and all inputs are never modified, so intermediate states can be reused.
@@ -25,9 +26,12 @@ Example
             ReactionPipeline({"OC(=O)c1ccc(F)nc1": "core"})
             .react(amines, reaction_list=["amide_coupling"])
             .deprotect()
+            .unique()  # one record per deprotected structure
             .react(amines, reaction_list=["snar_amine"], n_cores=8)
             .deprotect()
+            .unique()
             .write_csv("/data/out/products.csv")
+            .write_sdf("/data/out/products.sdf")
             .write_smi("/data/out/products.smi")
         )
         print(len(result), result.history)
@@ -79,6 +83,9 @@ CSV_COLUMNS: tuple[str, ...] = (
     "deprotected",
     *PROPERTY_COLUMNS,
 )
+
+# Index of the first property column in a CSV_COLUMNS row.
+_FIRST_PROPERTY = len(CSV_COLUMNS) - len(PROPERTY_COLUMNS)
 
 
 def compute_properties(smiles: str) -> list[float | int | str]:
@@ -424,7 +431,9 @@ class ReactionPipeline:
     step.  Each step returns a new pipeline whose library is the output of
     the step, so reactions can be chained: the products of one
     :meth:`react` (after an optional :meth:`deprotect`) are the ``A``
-    reactants of the next.
+    reactants of the next.  :meth:`write_csv`, :meth:`write_sdf` and
+    :meth:`write_smi` return the pipeline itself, so they can sit anywhere
+    in a chain.
 
     Parameters
     ----------
@@ -559,8 +568,11 @@ class ReactionPipeline:
         ----------
         deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
             Rules to apply.  None (default) uses
-            :func:`~smartreact.get_deprotections` (RDKit built-ins plus
-            smartreact's custom rules).
+            :func:`~smartreact.get_deprotections`: 23 of the 25 RDKit
+            built-ins plus smartreact's 13 custom rules.  The N-acetyl and
+            N-benzoyl amine rules are left out because they would also
+            cleave amides formed by :meth:`react`; pass
+            ``get_deprotections(include_n_acyl=True)`` to apply them.
 
         Notes
         -----
@@ -662,8 +674,8 @@ class ReactionPipeline:
         Notes
         -----
         Products are compared by the SMILES the enumerator returns, which
-        are canonical.  Functional-group keys are computed once per unique SMILES and cached
-        on the pipeline, so a partner library reused in later steps is not
+        are canonical.        Functional-group keys are computed once per unique SMILES and
+        cached on the pipeline, so a partner library reused in later steps is not
         classified again.  Pairs are generated lazily.
         """
         library_a = self._library
@@ -789,7 +801,8 @@ class ReactionPipeline:
         Columns are :data:`CSV_COLUMNS`.  After a :meth:`react` step there is
         one row per :class:`ProductRecord`.  Before any reaction there is one
         row per library molecule, with the SMILES in ``product`` and the
-        reactant/reaction columns empty.
+        reactant/reaction columns empty.  :meth:`write_sdf` writes the same
+        records and values as an SDF file.
 
         Parameters
         ----------
@@ -806,40 +819,115 @@ class ReactionPipeline:
             ``self``, unchanged.
         """
         out = _prepare_output(path)
+        n_rows = n_prop_failed = 0
+        with out.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(CSV_COLUMNS)
+            for _record, values in self._output_rows(properties):
+                writer.writerow(values)
+                n_rows += 1
+                n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
+        if n_prop_failed:
+            logger.warning("write_csv: properties missing for %d of %d rows", n_prop_failed, n_rows)
+        logger.info("write_csv: %d rows -> %s", n_rows, out)
+        return self
+
+    def write_sdf(self, path: str | Path, *, properties: bool = True) -> ReactionPipeline:
+        """Write one SDF record per product record (or per molecule).
+
+        The records are the same as the rows of :meth:`write_csv`.  Each
+        molecule is the final (deprotected) structure with 2D coordinates
+        (computed by RDKit's SDF writer), its title line is the compound
+        name, and it carries every column of :data:`CSV_COLUMNS` as an SD
+        property, in that order and with the same values as the CSV file
+        (empty columns are written as empty properties).
+
+        Parameters
+        ----------
+        path : str or Path
+            Output file.  Prefer an absolute path; parent folders are created
+            and an existing file is overwritten.
+        properties : bool
+            Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
+            structure.  If False those properties are left empty.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged.
+
+        Notes
+        -----
+        A final SMILES that RDKit cannot parse is still written, as an empty
+        molecule with all its properties, so the SDF and CSV files always
+        have the same records; such records are counted in a warning.
+        """
+        out = _prepare_output(path)
+        n_rows = n_prop_failed = n_bad_mol = 0
+        mol_cache: dict[str, Chem.Mol | None] = {}
+        with Chem.SDWriter(str(out)) as writer:
+            writer.SetProps(list(CSV_COLUMNS))  # only these SD properties, in this order
+            for r, values in self._output_rows(properties):
+                if r.final not in mol_cache:
+                    mol_cache[r.final] = Chem.MolFromSmiles(r.final)
+                cached = mol_cache[r.final]
+                if cached is None:
+                    n_bad_mol += 1
+                mol = Chem.Mol(cached) if cached is not None else Chem.Mol()
+                mol.SetProp("_Name", r.name)
+                for column, value in zip(CSV_COLUMNS, values, strict=True):
+                    mol.SetProp(column, str(value))
+                writer.write(mol)
+                n_rows += 1
+                n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
+        if n_bad_mol:
+            logger.warning(
+                "write_sdf: %d of %d records have an unparseable structure "
+                "(written as empty molecules)",
+                n_bad_mol,
+                n_rows,
+            )
+        if n_prop_failed:
+            logger.warning(
+                "write_sdf: properties missing for %d of %d records", n_prop_failed, n_rows
+            )
+        logger.info("write_sdf: %d records -> %s", n_rows, out)
+        return self
+
+    def _output_rows(
+        self, properties: bool
+    ) -> Iterator[tuple[ProductRecord, list[float | int | str]]]:
+        """Yield ``(record, values)`` with *values* in :data:`CSV_COLUMNS` order.
+
+        After a :meth:`react` step there is one row per :class:`ProductRecord`;
+        before any reaction, one row per library molecule.  Properties are
+        computed once per final structure.
+        """
         rows: Iterable[ProductRecord] = self._records or [
             ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
         ]
         blank: list[float | int | str] = [""] * len(PROPERTY_COLUMNS)
         prop_cache: dict[str, list[float | int | str]] = {}
-        n_rows = n_prop_failed = 0
-        with out.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(CSV_COLUMNS)
-            for r in rows:
-                props = blank
-                if properties:
-                    if r.final not in prop_cache:
-                        prop_cache[r.final] = compute_properties(r.final)
-                    props = prop_cache[r.final]
-                    n_prop_failed += props[0] == ""
-                writer.writerow(
-                    [
-                        r.name,
-                        r.reactant_a,
-                        r.reactant_a_name,
-                        r.reactant_b,
-                        r.reactant_b_name,
-                        r.reaction_name,
-                        r.product,
-                        r.deprotected,
-                        *props,
-                    ]
-                )
-                n_rows += 1
-        if n_prop_failed:
-            logger.warning("write_csv: properties missing for %d of %d rows", n_prop_failed, n_rows)
-        logger.info("write_csv: %d rows -> %s", n_rows, out)
-        return self
+        for r in rows:
+            props = blank
+            if properties:
+                if r.final not in prop_cache:
+                    prop_cache[r.final] = compute_properties(r.final)
+                props = prop_cache[r.final]
+            yield (
+                r,
+                [
+                    r.name,
+                    r.reactant_a,
+                    r.reactant_a_name,
+                    r.reactant_b,
+                    r.reactant_b_name,
+                    r.reaction_name,
+                    r.product,
+                    r.deprotected,
+                    *props,
+                ],
+            )
 
     def write_smi(
         self, path: str | Path, *, delimiter: str = " ", header: bool = False
@@ -847,7 +935,8 @@ class ReactionPipeline:
         """Write the library as a SMILES file, one ``SMILES<delimiter>name`` per line.
 
         The library holds the unique final structures (deprotected, if
-        :meth:`deprotect` was run), so the file can be read back with
+        :meth:`deprotect` was run).  Read the file back with
+        :meth:`BBLibrary.from_smiles` (same ``delimiter`` and ``header``) or
         ``rdkit.Chem.SmilesMolSupplier(path, delimiter=delimiter, titleLine=header)``.
 
         Parameters

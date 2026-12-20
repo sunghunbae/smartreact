@@ -531,6 +531,62 @@ def test_write_csv_directory_path_raises(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# write_sdf
+# --------------------------------------------------------------------------- #
+def read_sdf(path: Path) -> list[Chem.Mol]:
+    mols = list(Chem.SDMolSupplier(str(path), sanitize=True, removeHs=False))
+    assert all(m is not None for m in mols)
+    return mols
+
+
+def test_write_sdf_matches_csv(acids, amines, tmp_path):
+    """Every SDF record carries all CSV columns, with the same values, in order."""
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    assert any(r.deprotected for r in p.records)  # precondition: covers deprotected rows
+    assert p.write_sdf(tmp_path / "nested" / "products.sdf") is p
+    p.write_csv(tmp_path / "products.csv")
+    mols = read_sdf(tmp_path / "nested" / "products.sdf")
+    rows = read_csv(tmp_path / "products.csv")
+    assert len(mols) == len(rows) == len(p.records)
+    for mol, row, rec in zip(mols, rows, p.records, strict=True):
+        assert list(mol.GetPropNames()) == list(CSV_COLUMNS)
+        assert {c: mol.GetProp(c) for c in CSV_COLUMNS} == row
+        assert mol.GetProp("_Name") == rec.name
+        assert Chem.MolToSmiles(mol) == canon(rec.final)  # structure is the final one
+        assert mol.GetNumConformers() == 1 and not mol.GetConformer().Is3D()
+        assert abs(mol.GetConformer().GetPositions()).sum() > 0  # real 2D layout, not all zeros
+
+
+def test_write_sdf_before_reaction_and_without_properties(tmp_path):
+    out = tmp_path / "start.sdf"
+    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out)
+    (mol,) = read_sdf(out)
+    assert mol.GetProp("_Name") == mol.GetProp("name") == "EtOH"
+    assert mol.GetProp("product") == "CCO" and mol.GetProp("reaction_name") == ""
+    assert mol.GetProp("heavy_atoms") == "3"
+
+    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out, properties=False)
+    (mol,) = read_sdf(out)
+    assert all(mol.GetProp(c) == "" for c in PROPERTY_COLUMNS)
+
+
+def test_write_sdf_keeps_unparseable_records(tmp_path, caplog):
+    p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {**lib, "not_a_smiles": "bad"}, "inject")
+    with caplog.at_level(logging.WARNING, logger="smartreact.pipeline"):
+        p.write_sdf(tmp_path / "bad.sdf")
+    mols = read_sdf(tmp_path / "bad.sdf")
+    assert [m.GetProp("_Name") for m in mols] == ["EtOH", "bad"]
+    assert mols[1].GetNumAtoms() == 0 and mols[1].GetProp("product") == "not_a_smiles"
+    assert "1 of 2 records have an unparseable structure" in caplog.text
+    assert "properties missing for 1 of 2 records" in caplog.text
+
+
+def test_write_sdf_directory_path_raises(tmp_path):
+    with pytest.raises(IsADirectoryError):
+        ReactionPipeline({"CCO": "EtOH"}).write_sdf(tmp_path)
+
+
+# --------------------------------------------------------------------------- #
 # write_smi
 # --------------------------------------------------------------------------- #
 def test_write_smi_round_trip(acids, amines, tmp_path):

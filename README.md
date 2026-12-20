@@ -320,6 +320,7 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
         .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
                 name="heavy_atoms<=35")
         .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, ...
+        .write_sdf("/data/out/products.sdf")  # same columns as SD properties
         .write_smi("/data/out/products.smi")
     )
     print(result)          # ReactionPipeline(n=..., records=..., steps=...)
@@ -338,6 +339,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
 | `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
 | `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
+| `write_sdf(path, *, properties=True)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary.from_smiles()` |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 
